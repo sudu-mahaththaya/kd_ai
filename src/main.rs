@@ -360,6 +360,112 @@ fn jq_stdin(filter: &str, input: &str) -> String {
     }
 }
 
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn today_str(epoch: i64) -> String {
+    let z = epoch.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+fn usage_local_path() -> PathBuf {
+    config_dir().join("usage_local.json")
+}
+
+/// Count one provider API call in the shared local-usage file (GUI reads it too).
+fn bump_usage(provider: &str) {
+    let path = usage_local_path();
+    let input = std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_string());
+    let today = today_str(now_epoch());
+    let now = now_epoch();
+    let filter = ".days = (.days // {}) | .recent = (.recent // {}) | .days[$d][$p] = ((.days[$d][$p] // 0) + 1) | .recent[$p] = (((.recent[$p] // []) + [$t]) | map(select(. > ($t - 120))))";
+    let out = jq_stdin_args(filter, &input, &[("d", &today), ("p", provider)], &[("t", now)]);
+    if out.trim().is_empty() {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, out);
+}
+
+fn recents_path() -> PathBuf {
+    config_dir().join("recents.json")
+}
+
+fn push_recent(model_ref: &str) {
+    let mut recents: Vec<String> = Vec::new();
+    if let Ok(content) = std::fs::read_to_string(recents_path()) {
+        let out = jq_stdin(".[]? // empty", &content);
+        recents = out.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
+    recents.retain(|r| r != model_ref);
+    recents.insert(0, model_ref.to_string());
+    recents.truncate(8);
+    let esc = |x: &str| x.replace('\\', "\\\\").replace('"', "\\\"");
+    let txt = format!("[{}]\n", recents.iter().map(|r| format!("\"{}\"", esc(r))).collect::<Vec<_>>().join(", "));
+    if let Some(dir) = recents_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(recents_path(), txt);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(recents_path(), std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn cmd_recent() {
+    if let Ok(content) = std::fs::read_to_string(recents_path()) {
+        let out = jq_stdin(".[]? // empty", &content);
+        print!("{}", out);
+        if !out.is_empty() && !out.ends_with('\n') {
+            println!();
+        }
+    }
+}
+
+/// Run jq with --arg/--argjson pairs, feeding `input` on stdin.
+fn jq_stdin_args(filter: &str, input: &str, str_args: &[(&str, &str)], num_args: &[(&str, i64)]) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("jq");
+    for (k, v) in str_args {
+        cmd.arg("--arg").arg(*k).arg(*v);
+    }
+    for (k, v) in num_args {
+        cmd.arg("--argjson").arg(*k).arg(v.to_string());
+    }
+    cmd.arg("-c").arg(filter);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
+        _ => String::new(),
+    }
+}
+
 // ---------- provider info from opencode config ----------
 
 fn provider_entries() -> Vec<(String, String, String)> {
@@ -388,6 +494,7 @@ fn check_provider(id: &str) -> bool {
                 None => return false,
             }
         };
+        bump_usage(&pid);
         let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
         let bearer: Vec<(&str, String)> = if key.is_empty() {
             Vec::new()
@@ -499,6 +606,7 @@ fn fetch_models(id: &str) -> Vec<String> {
         if pid != id {
             continue;
         }
+        bump_usage(&pid);
         let key = if envn.is_empty() {
             String::new()
         } else {
@@ -1342,6 +1450,7 @@ fn set_model(id: &str, mid: &str) -> String {
     let args: Vec<&str> = vec!["--arg", "m", &m, r#".model = $m"#];
     let out = jq(&args);
     write_opencode_config(&out);
+    push_recent(&m);
     m
 }
 
@@ -1602,6 +1711,7 @@ fn help() {
     println!("  kd_ai gui        open the kd Free AI desktop app (./install.sh --gui)");
     println!("  kd_ai update     git pull + rebuild + reinstall (via install.sh --update)");
     println!("  kd_ai version    print kd_ai and kd Free AI versions");
+    println!("  kd_ai recent     list recently installed models");
 }
 
 fn main() {
@@ -1629,11 +1739,21 @@ fn main() {
                 cmd_dashboard(Screen::Providers);
                 return;
             }
-            match args.get(3) {
-                Some(model) => cmd_use_model(&args[2], model),
-                None => cmd_use(&args[2]),
+            if args[2].contains('/') {
+                // full ref: kd_ai use <provider>/<model...>
+                let full = args[2..].join("/");
+                match full.split_once('/') {
+                    Some((pid, mid)) => cmd_use_model(pid, mid),
+                    None => cmd_use(&full),
+                }
+            } else {
+                match args.get(3) {
+                    Some(model) => cmd_use_model(&args[2], model),
+                    None => cmd_use(&args[2]),
+                }
             }
         }
+        "recent" => cmd_recent(),
         "keys" => cmd_keys(),
         "guide" => cmd_guide(args.get(2).map(|s| s.as_str())),
         "setup" => cmd_setup(),

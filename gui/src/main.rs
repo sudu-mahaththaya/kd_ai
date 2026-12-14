@@ -44,7 +44,6 @@ const DEFS: &[Def] = &[
 // ---------------------------------------------------------------- data types
 
 #[derive(Clone, Default)]
-#[allow(dead_code)] // max_out/price_out/owned_by parsed for completeness; inspector shows ctx/latency/price_in
 struct ModelInfo {
     id: String,
     context: Option<u64>,
@@ -65,6 +64,7 @@ enum Tab {
 enum Msg {
     ProviderData(String, bool, Vec<ModelInfo>, u64),
     Usage(Option<(String, Option<f64>)>),
+    UpdateDone(bool, String),
 }
 
 struct ProviderState {
@@ -129,6 +129,42 @@ fn load_keys() -> Vec<(String, String)> {
 
 fn key_for(keys: &[(String, String)], name: &str) -> Option<String> {
     keys.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+fn recents_path() -> PathBuf {
+    PathBuf::from(home()).join(".kd_ai").join("recents.json")
+}
+
+fn load_recents() -> Vec<String> {
+    if let Ok(content) = std::fs::read_to_string(recents_path()) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Some(arr) = v.as_array() {
+                return arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn push_recent(model_ref: &str) {
+    let mut recents = load_recents();
+    recents.retain(|r| r != model_ref);
+    recents.insert(0, model_ref.to_string());
+    recents.truncate(8);
+    if let Some(dir) = recents_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let val = serde_json::Value::Array(
+        recents.into_iter().map(serde_json::Value::String).collect(),
+    );
+    if let Ok(txt) = serde_json::to_string(&val) {
+        let _ = std::fs::write(recents_path(), txt);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(recents_path(), std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 fn save_keys(keys: &[(String, String)]) {
@@ -727,6 +763,7 @@ struct KdApp {
     test_pending: Option<String>,
     fonts_set: bool,
     usage_local: LocalUsage,
+    recents: Vec<String>,
 }
 
 impl Default for KdApp {
@@ -753,6 +790,7 @@ impl Default for KdApp {
             test_pending: None,
             fonts_set: false,
             usage_local: load_usage(),
+            recents: load_recents(),
         };
         refresh_all(keys, app.tx.clone());
         app
@@ -773,6 +811,8 @@ impl KdApp {
         let Some(model) = self.selected_model.clone() else { return };
         match install_to_opencode(def, &model) {
             Ok(mref) => {
+                push_recent(&mref);
+                self.recents = load_recents();
                 self.current_model = mref.clone();
                 self.message = Some((format!("Installed to OpenCode: {}", mref), true));
             }
@@ -809,6 +849,37 @@ impl KdApp {
         self.states.remove(def.id);
         self.message = Some((format!("Removed {}", def.env), true));
         self.refresh();
+    }
+
+    fn start_update(&mut self) {
+        self.message = Some(("Updating… (git pull + rebuild can take a minute)".to_string(), true));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut repo: Option<PathBuf> = None;
+            let meta = PathBuf::from(home()).join(".kd_ai").join("install.json");
+            if let Ok(content) = std::fs::read_to_string(&meta) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(d) = v.get("repo_dir").and_then(|x| x.as_str()) {
+                        repo = Some(PathBuf::from(d));
+                    }
+                }
+            }
+            let repo = repo.unwrap_or_else(|| PathBuf::from(home()).join("Project").join("kd_ai"));
+            let script = repo.join("install.sh");
+            if !script.exists() {
+                let _ = tx.send(Msg::UpdateDone(false, format!("install.sh not found in {}", repo.display())));
+                return;
+            }
+            match Command::new("bash").arg(&script).arg("--update").current_dir(&repo).output() {
+                Ok(out) => {
+                    let tail = String::from_utf8_lossy(&out.stdout).lines().rev().take(3).collect::<Vec<_>>().join(" | ");
+                    let _ = tx.send(Msg::UpdateDone(out.status.success(), tail));
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::UpdateDone(false, e.to_string()));
+                }
+            }
+        });
     }
 
     fn test_connection(&mut self, candidate: String) {
@@ -855,6 +926,16 @@ impl eframe::App for KdApp {
                     self.states.insert(id, ProviderState { status: Some(ok), models, latency_ms: Some(latency) });
                 }
                 Msg::Usage(u) => self.or_usage = u,
+                Msg::UpdateDone(ok, tail) => {
+                    self.message = Some((
+                        if ok {
+                            "Updated ✓ — restart kd Free AI to load the new version".to_string()
+                        } else {
+                            format!("Update failed: {}", tail)
+                        },
+                        ok,
+                    ));
+                }
             }
         }
         if !self.started {
@@ -903,12 +984,16 @@ impl eframe::App for KdApp {
                         });
                     clicked
                 };
-                let right_group = |ui: &mut Ui, current: &str| -> (bool, bool) {
+                let right_group = |ui: &mut Ui, current: &str| -> (bool, bool, bool) {
                     let mut refresh = false;
                     let mut copied = false;
+                    let mut update = false;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill_secondary(ui, "⟳ Refresh") {
                             refresh = true;
+                        }
+                        if pill_secondary(ui, "Update") {
+                            update = true;
                         }
                         let chip = egui::Button::new(mono(format!("path: {}", current), 12.0, C_PRIMARY))
                             .fill(Color32::from_rgba_premultiplied(27, 32, 36, 180))
@@ -918,7 +1003,7 @@ impl eframe::App for KdApp {
                             copied = true;
                         }
                     });
-                    (refresh, copied)
+                    (refresh, copied, update)
                 };
                 if wide {
                     ui.horizontal(|ui| {
@@ -934,7 +1019,10 @@ impl eframe::App for KdApp {
                         if let Some(t) = nav(ui, &self.tab) {
                             self.tab = t;
                         }
-                        let (refresh, copied) = right_group(ui, &self.current_model.clone());
+                        let (refresh, copied, update) = right_group(ui, &self.current_model.clone());
+                        if update {
+                            self.start_update();
+                        }
                         if copied {
                             ui.ctx().copy_text(self.current_model.clone());
                             self.message = Some((format!("Copied {}", self.current_model), true));
@@ -955,7 +1043,10 @@ impl eframe::App for KdApp {
                                 );
                             }
                         });
-                        let (refresh, copied) = right_group(ui, &self.current_model.clone());
+                        let (refresh, copied, update) = right_group(ui, &self.current_model.clone());
+                        if update {
+                            self.start_update();
+                        }
                         if copied {
                             ui.ctx().copy_text(self.current_model.clone());
                             self.message = Some((format!("Copied {}", self.current_model), true));
@@ -1227,6 +1318,36 @@ impl KdApp {
                 }
             });
             ui.add_space(16.0);
+            if !self.recents.is_empty() {
+                let recents = self.recents.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Recent:").size(12.0).color(C_MUTED));
+                    for r in &recents {
+                        let chip = egui::Button::new(mono(r.clone(), 11.0, C_PRIMARY))
+                            .fill(Color32::from_rgba_premultiplied(27, 32, 36, 200))
+                            .stroke(Stroke::new(1.0_f32, C_OUTLINE_VAR))
+                            .corner_radius(CornerRadius::same(255));
+                        if ui.add(chip).clicked() {
+                            if let Some((pid, mid)) = r.split_once('/') {
+                                if let Some(d) = DEFS.iter().find(|d| d.id == pid) {
+                                    match install_to_opencode(d, mid) {
+                                        Ok(mref) => {
+                                            push_recent(&mref);
+                                            self.recents = load_recents();
+                                            self.current_model = mref.clone();
+                                            self.message = Some((format!("Installed to OpenCode: {}", mref), true));
+                                        }
+                                        Err(e) => {
+                                            self.message = Some((format!("Install failed: {}", e), false));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.add_space(16.0);
+            }
 
             // telemetry cards (responsive: stack on narrow windows)
             let tele_cards: Vec<(String, String, Color32, String, String, Option<f64>)> = {
@@ -1536,6 +1657,19 @@ impl KdApp {
                             ui.label(mono(price_s, 11.0, C_GREEN));
                         });
                     });
+                    let mut extra_specs: Vec<String> = Vec::new();
+                    if let Some(mo) = m.max_out {
+                        extra_specs.push(format!("max out {}", fmt_num(mo)));
+                    }
+                    if !m.price_out.is_empty() && m.price_out.parse::<f64>().map(|v| v != 0.0).unwrap_or(false) {
+                        extra_specs.push(format!("out {}", m.price_out));
+                    }
+                    if !m.owned_by.is_empty() {
+                        extra_specs.push(format!("by {}", m.owned_by));
+                    }
+                    if !extra_specs.is_empty() {
+                        ui.label(mono(extra_specs.join(" · "), 11.0, C_MUTED));
+                    }
                     if self.current_model == format!("{}/{}", def.id, m.id) {
                         ui.add_space(4.0);
                         ui.label(RichText::new("✓ active in OpenCode").color(C_GREEN).strong());
@@ -1581,6 +1715,7 @@ impl KdApp {
     }
 
     fn ui_models(&mut self, ui: &mut Ui) {
+        ScrollArea::vertical().id_salt("models_page").show(ui, |ui| {
         let def = self.def();
         let has_key = def.env.is_empty() || key_for(&self.keys, def.env).is_some();
         let (status_opt, models): (Option<bool>, Vec<ModelInfo>) = match self.state(def.id) {
@@ -1686,10 +1821,11 @@ impl KdApp {
                 self.selected_model = Some(c);
             }
         }
+        });
     }
 
-
     fn ui_keys(&mut self, ui: &mut Ui) {
+        ScrollArea::vertical().id_salt("keys_page").show(ui, |ui| {
         let def = self.def();
         ui.label(head(format!("{} — API key", def.name), 20.0, C_TEXT));
         ui.add_space(8.0);
@@ -1823,8 +1959,23 @@ impl KdApp {
                     let col = n % 2;
                     glass_card(&mut cols[col], |ui| {
                         ui.set_width(ui.available_width());
-                        // inner content duplicated via closure below is not possible on &mut cols twice; use direct render:
-                        ui.label(head(d.name, 15.0, C_TEXT));
+                        ui.horizontal(|ui| {
+                            ui.label(head(d.name, 15.0, C_TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (txt, colr) = match _status {
+                                    Some(true) => ("OK", C_GREEN),
+                                    Some(false) => ("FAIL", C_RED),
+                                    None => {
+                                        if d.env.is_empty() || masked.is_some() {
+                                            ("…", C_WARN)
+                                        } else {
+                                            ("no key", C_OUTLINE)
+                                        }
+                                    }
+                                };
+                                ui.label(mono(txt, 11.0, colr));
+                            });
+                        });
                         let (_, _, summary) = rate_for(d.id);
                         ui.label(mono(summary, 11.0, C_MUTED));
                         if d.env.is_empty() {
@@ -1845,9 +1996,11 @@ impl KdApp {
             self.selected = i;
             self.key_input.clear();
         }
+        });
     }
 
     fn ui_guide(&mut self, ui: &mut Ui) {
+        ScrollArea::vertical().id_salt("guide_page").show(ui, |ui| {
         let def = self.def();
         ui.label(head("OpenCode Free-Tier Setup Guide", 18.0, C_TEXT));
         ui.label(
@@ -1939,6 +2092,7 @@ impl KdApp {
                 .show(ui, |ui| {
                     ui.label(mono(json_text, 12.0, C_TEXT));
                 });
+        });
         });
     }
 }
@@ -2163,10 +2317,17 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("HOME", &home);
+        std::fs::write(
+            home.join(".kd_ai").join("recents.json"),
+            "[\"groq/openai/gpt-oss-20b\", \"openrouter/meta-llama/llama-3.3-70b-instruct:free\"]",
+        )
+        .unwrap();
         for (name, w, h, workspace) in [
             ("home_1220", 1220.0f32, 780.0f32, false),
             ("workspace_1220", 1220.0, 780.0, true),
             ("home_760", 760.0, 600.0, false),
+            ("keys_1220", 1220.0, 780.0, false),
+            ("guide_1220", 1220.0, 780.0, false),
         ] {
             let mut harness = Harness::builder()
                 .with_size(egui::Vec2::new(w, h))
@@ -2223,6 +2384,10 @@ mod tests {
                 harness.state_mut().tab = Tab::Models;
                 harness.state_mut().selected_model =
                     Some("meta-llama/llama-3.3-70b-instruct:free".into());
+            } else if name.contains("keys") {
+                harness.state_mut().tab = Tab::Keys;
+            } else if name.contains("guide") {
+                harness.state_mut().tab = Tab::Guide;
             }
             harness.step();
             harness.step();
