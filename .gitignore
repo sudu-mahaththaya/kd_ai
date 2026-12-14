@@ -3,3 +3,6 @@ keys.env
 *.env
 !keys.env.example
 gui/target
+gui/tests/snapshots/*.diff.png
+gui/tests/snapshots/*.new.png
+gui/tests/snapshots/*.old.png
