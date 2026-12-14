@@ -1,5 +1,7 @@
 # kd_ai
 
+🌐 **Website:** https://sudu-mahaththaya.github.io/kd_ai/
+
 CLI tool to manage free AI provider API keys and bind them into OpenCode.
 
 - Keys are stored in `~/.kd_ai/keys.env` (as `KEY=value` lines). The file is

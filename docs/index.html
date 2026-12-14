@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kd_ai — Free AI Models for OpenCode | Easy Setup, No Credit Card</title>
+  <meta name="description" content="kd_ai binds completely free AI providers into OpenCode and syncs every free model into /models automatically. One-command install, guided 3-step setup, desktop GUI + CLI. No credit card, no top-ups.">
+  <meta name="keywords" content="kd_ai, OpenCode, free AI models, free LLM API, OpenRouter free, Groq free tier, Google AI Studio, Felo AI, AI coding assistant, terminal AI, opencode providers, free GPT alternatives">
+  <meta name="author" content="sudu-mahaththaya">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <link rel="canonical" href="https://sudu-mahaththaya.github.io/kd_ai/">
+  <meta name="theme-color" content="#0F1418">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="kd_ai">
+  <meta property="og:title" content="kd_ai — Free AI Models for OpenCode, Easy Setup">
+  <meta property="og:description" content="Bind completely free AI providers into OpenCode and sync every free model automatically. One-command install. No credit card, no top-ups.">
+  <meta property="og:url" content="https://sudu-mahaththaya.github.io/kd_ai/">
+  <meta property="og:image" content="https://sudu-mahaththaya.github.io/kd_ai/assets/og-image.png">
+  <meta property="og:image:width" content="1220">
+  <meta property="og:image:height" content="780">
+  <meta property="og:image:alt" content="kd Free AI desktop app showing the guided 3-step setup for free OpenCode models">
+
+  <!-- Twitter -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="kd_ai — Free AI Models for OpenCode, Easy Setup">
+  <meta name="twitter:description" content="Bind completely free AI providers into OpenCode and sync every free model automatically. One-command install. No credit card, no top-ups.">
+  <meta name="twitter:image" content="https://sudu-mahaththaya.github.io/kd_ai/assets/og-image.png">
+  <meta name="twitter:image:alt" content="kd Free AI desktop app showing the guided 3-step setup for free OpenCode models">
+
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="preload" as="image" href="assets/home.png" fetchpriority="high">
+
+  <!-- Structured data: software -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "kd_ai",
+    "alternateName": "kd Free AI",
+    "description": "Binds completely free AI providers into OpenCode and syncs every free model into OpenCode's /models picker automatically. CLI dashboard + desktop GUI, one-command install, no credit card and no top-ups required.",
+    "url": "https://sudu-mahaththaya.github.io/kd_ai/",
+    "downloadUrl": "https://github.com/sudu-mahaththaya/kd_ai",
+    "softwareVersion": "0.8.1",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "Linux, macOS",
+    "author": {
+      "@type": "Person",
+      "name": "sudu-mahaththaya",
+      "url": "https://github.com/sudu-mahaththaya"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "featureList": [
+      "One-command install of CLI and desktop GUI",
+      "Guided 3-step setup: add a free key, Easy setup, pick a model",
+      "Automatic sync of free models into OpenCode /models",
+      "Free-only providers: paid models excluded, balance-required providers removed",
+      "Machine-readable status output (kd_ai status --json)",
+      "Live provider health checks and rate-limit probes"
+    ]
+  }
+  </script>
+
+  <!-- Structured data: FAQ (matches visible FAQ section) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "Is kd_ai really free?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. kd_ai itself is open source, and it only configures providers/models that are completely free to use. Providers that require a prepaid balance are not supported, and for OpenRouter and Felo only :free (zero-price) models are synced into OpenCode."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Do I need a credit card for the AI providers?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. kd_ai guides you to free tiers that need no credit card — for example Groq, Google AI Studio, OpenRouter (:free models), Felo (:free models) and Pollinations. Run kd_ai guide inside the app for signup links and steps per provider."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "How do models show up in OpenCode?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "kd_ai setup (kd_ai easy) fetches each provider's real model list and writes the free chat models into OpenCode's config under providers.<id>.models. OpenCode then offers them in /models with no restart needed. Run kd_ai sync anytime to refresh the lists."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Where are my API keys stored?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "In ~/.kd_ai/keys.env with mode 600 permissions (owner read/write only). The OpenCode config that receives provider bindings is also written with mode 600."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Which operating systems are supported?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Linux and macOS. You need Rust (cargo), jq and curl to build, plus OpenCode itself. The installer prints exact install hints if a dependency is missing."
+        }
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #0F1418;
+      --surface: #151C21;
+      --surface-2: #13191E;
+      --text: #DEE3E8;
+      --muted: #BDC8D1;
+      --outline: #3E484F;
+      --primary: #8ED5FF;
+      --on-primary: #00354A;
+      --green: #34D399;
+      --amber: #FFC176;
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(700px 420px at 105% -5%, rgba(142, 213, 255, 0.13), transparent 60%),
+        radial-gradient(820px 520px at -10% 105%, rgba(33, 75, 97, 0.35), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    .skip-link {
+      position: absolute; left: -9999px; top: 0;
+      background: var(--primary); color: var(--on-primary);
+      padding: 10px 18px; border-radius: 0 0 12px 0; font-weight: 700; z-index: 50;
+    }
+    .skip-link:focus { left: 0; }
+    a { color: var(--primary); }
+    a:focus-visible, button:focus-visible { outline: 3px solid var(--primary); outline-offset: 3px; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+
+    header.site {
+      position: sticky; top: 0; z-index: 10;
+      background: rgba(15, 20, 24, 0.88);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--outline);
+    }
+    .site-row { display: flex; align-items: center; gap: 18px; padding: 14px 0; flex-wrap: wrap; }
+    .logo { font-weight: 800; font-size: 1.05rem; letter-spacing: -0.01em; color: var(--text); text-decoration: none; }
+    .logo .dot { color: var(--primary); }
+    nav.main-nav { display: flex; gap: 6px; margin-inline-start: auto; flex-wrap: wrap; }
+    nav.main-nav a {
+      color: var(--muted); text-decoration: none; font-size: 0.95rem;
+      padding: 9px 16px; border-radius: 999px; border: 1px solid transparent;
+    }
+    nav.main-nav a:hover { color: var(--text); border-color: var(--outline); }
+    nav.main-nav a.cta { background: var(--primary); color: var(--on-primary); font-weight: 700; }
+    nav.main-nav a.cta:hover { color: var(--on-primary); }
+
+    .hero { padding: 64px 0 40px; text-align: center; }
+    .eyebrow {
+      display: inline-block; font-size: 0.8rem; font-weight: 700; letter-spacing: 0.08em;
+      color: var(--primary); border: 1px solid var(--outline); border-radius: 999px;
+      padding: 5px 14px; margin-bottom: 20px; background: var(--surface-2);
+    }
+    h1 {
+      font-size: clamp(2.1rem, 5.2vw, 3.4rem); line-height: 1.12; letter-spacing: -0.02em;
+      margin: 0 0 16px; font-weight: 800;
+    }
+    h1 .accent { color: var(--primary); }
+    .lede { font-size: clamp(1.02rem, 2vw, 1.22rem); color: var(--muted); max-width: 680px; margin: 0 auto 30px; }
+    .install-box {
+      display: flex; gap: 10px; justify-content: center; align-items: stretch; flex-wrap: wrap;
+      max-width: 720px; margin: 0 auto;
+    }
+    .install-box code {
+      flex: 1 1 420px; text-align: left; overflow-x: auto; white-space: nowrap;
+      background: var(--surface); border: 1px solid var(--outline); border-radius: 14px;
+      padding: 14px 18px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.92rem; color: var(--text);
+    }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-height: 48px; padding: 12px 24px; border-radius: 999px;
+      font-weight: 700; font-size: 1rem; text-decoration: none; cursor: pointer;
+      border: 1px solid var(--outline); background: var(--surface); color: var(--text);
+      font-family: inherit;
+    }
+    .btn.primary { background: var(--primary); color: var(--on-primary); border-color: transparent; }
+    .btn:hover { filter: brightness(1.08); }
+    .hero-note { color: var(--muted); font-size: 0.9rem; margin-top: 14px; }
+    .hero-shot { margin: 44px auto 0; max-width: 920px; }
+    .hero-shot img {
+      width: 100%; height: auto; display: block; border-radius: var(--radius);
+      border: 1px solid var(--outline);
+    }
+    figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 10px; text-align: center; }
+
+    section { padding: 44px 0; }
+    h2 { font-size: clamp(1.5rem, 3vw, 2rem); letter-spacing: -0.015em; margin: 0 0 10px; }
+    .section-sub { color: var(--muted); margin: 0 0 26px; max-width: 640px; }
+    .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--outline); border-radius: var(--radius);
+      padding: 22px;
+    }
+    .step-num {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 38px; height: 38px; border-radius: 50%;
+      background: var(--primary); color: var(--on-primary); font-weight: 800; font-size: 1.05rem;
+      margin-bottom: 12px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.12rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.97rem; }
+    .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+    .features .card h3 { color: var(--text); }
+    .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; }
+    .shots figure { margin: 0; }
+    .shots img { width: 100%; height: auto; display: block; border-radius: var(--radius); border: 1px solid var(--outline); }
+
+    .table-scroll { overflow-x: auto; border: 1px solid var(--outline); border-radius: var(--radius); background: var(--surface); }
+    table { border-collapse: collapse; width: 100%; min-width: 560px; }
+    th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--outline); font-size: 0.95rem; }
+    th { color: var(--primary); font-size: 0.82rem; letter-spacing: 0.06em; text-transform: uppercase; }
+    tr:last-child td { border-bottom: none; }
+    td code, .cmd code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.88rem; color: var(--primary); }
+
+    .commands { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .cmd { background: var(--surface); border: 1px solid var(--outline); border-radius: var(--radius); padding: 18px 20px; }
+    .cmd h3 { margin: 0 0 6px; font-size: 1rem; }
+    .cmd p { margin: 0; color: var(--muted); font-size: 0.93rem; }
+    .cmd pre {
+      margin: 12px 0 0; background: var(--surface-2); border: 1px solid var(--outline);
+      border-radius: 10px; padding: 10px 14px; overflow-x: auto;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.9rem; color: var(--text);
+    }
+
+    details {
+      background: var(--surface); border: 1px solid var(--outline); border-radius: 14px;
+      padding: 16px 20px; margin-bottom: 12px;
+    }
+    summary { cursor: pointer; font-weight: 700; font-size: 1.02rem; }
+    details p { color: var(--muted); margin: 10px 0 2px; }
+    summary:focus-visible { outline: 3px solid var(--primary); outline-offset: 3px; border-radius: 6px; }
+
+    .cta-band {
+      background: var(--surface); border: 1px solid var(--outline); border-radius: var(--radius);
+      padding: 34px 26px; text-align: center;
+    }
+    .cta-band p { color: var(--muted); margin: 8px auto 22px; max-width: 560px; }
+    .cta-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+
+    footer.site { border-top: 1px solid var(--outline); padding: 30px 0 44px; color: var(--muted); font-size: 0.92rem; }
+    .footer-row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    footer.site nav { display: flex; gap: 18px; flex-wrap: wrap; }
+    footer.site a { color: var(--muted); text-decoration: none; }
+    footer.site a:hover { color: var(--primary); }
+
+    @media (max-width: 640px) {
+      .hero { padding: 44px 0 28px; }
+      section { padding: 32px 0; }
+      nav.main-nav { margin-inline-start: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site">
+    <div class="wrap site-row">
+      <a class="logo" href="./" aria-label="kd_ai home">kd<span class="dot">_</span>ai</a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <a href="#how">How it works</a>
+        <a href="#providers">Providers</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#faq">FAQ</a>
+        <a class="cta" href="https://github.com/sudu-mahaththaya/kd_ai" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <div class="wrap hero">
+      <p class="eyebrow">FREE MODELS · OPENCODE · NO CREDIT CARD</p>
+      <h1>Free AI models for OpenCode,<br><span class="accent">set up in three steps.</span></h1>
+      <p class="lede">
+        kd_ai binds completely free AI providers into OpenCode and syncs every free model into
+        OpenCode&rsquo;s <code>/models</code> picker automatically — one-command install, guided setup,
+        no credit card and no top-ups, ever.
+      </p>
+      <div class="install-box">
+        <code id="install-cmd">git clone https://github.com/sudu-mahaththaya/kd_ai.git &amp;&amp; cd kd_ai &amp;&amp; ./install.sh</code>
+        <button class="btn primary" id="copy-install" type="button" aria-label="Copy install command">Copy install command</button>
+      </div>
+      <p class="hero-note">Installs the CLI + desktop GUI, then binds your free providers and syncs their models.</p>
+
+      <figure class="hero-shot">
+        <img src="assets/home.png" width="1220" height="780"
+             alt="kd Free AI desktop app home screen with the guided 3-step setup: add a free key, Easy setup, pick a model" fetchpriority="high">
+        <figcaption>The kd Free AI home screen — three steps from zero to free models in OpenCode.</figcaption>
+      </figure>
+    </div>
+
+    <!-- How it works -->
+    <section id="how" aria-labelledby="how-heading">
+      <div class="wrap">
+        <h2 id="how-heading">How it works</h2>
+        <p class="section-sub">Most tools make you hand-write OpenCode config and discover broken placeholder models. kd_ai does the boring parts for you.</p>
+        <div class="steps">
+          <article class="card">
+            <span class="step-num" aria-hidden="true">1</span>
+            <h3>Add a free key</h3>
+            <p>kd_ai guide lists free signup links (Groq, Google AI Studio, OpenRouter, Felo…). Paste keys into <code>~/.kd_ai/keys.env</code> or the GUI&rsquo;s API Keys tab. Stored locally, mode 600.</p>
+          </article>
+          <article class="card">
+            <span class="step-num" aria-hidden="true">2</span>
+            <h3>Run Easy setup</h3>
+            <p><code>kd_ai easy</code> binds every free provider and syncs all free models into OpenCode&rsquo;s config, then health-checks them. Paid models are excluded; balance-required providers are never used.</p>
+          </article>
+          <article class="card">
+            <span class="step-num" aria-hidden="true">3</span>
+            <h3>Pick a model in OpenCode</h3>
+            <p>Run <code>opencode</code>, press <code>/models</code>, choose any free model. Config changes apply live — no restart. Refresh lists anytime with <code>kd_ai sync</code>.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section aria-labelledby="features-heading">
+      <div class="wrap">
+        <h2 id="features-heading">Why kd_ai</h2>
+        <p class="section-sub">Built for people who want free models to just work in OpenCode — a small Rust CLI plus a native desktop GUI (egui), sharing one config.</p>
+        <div class="features">
+          <article class="card">
+            <h3>Truly free only</h3>
+            <p>Only completely-free providers and models are configured. OpenRouter and Felo sync <code>:free</code> models only; paid catalog models are disabled so they never clutter your picker.</p>
+          </article>
+          <article class="card">
+            <h3>Models that actually show up</h3>
+            <p>Other tools write a placeholder <code>default</code> model. kd_ai fetches each provider&rsquo;s real model list and writes every free chat model into OpenCode &mdash; so <code>/models</code> works first try.</p>
+          </article>
+          <article class="card">
+            <h3>One-command install</h3>
+            <p><code>./install.sh</code> builds and installs the CLI and the kd Free AI desktop app, creates your keys file, and runs setup + checks. Friendly hints if a dependency is missing.</p>
+          </article>
+          <article class="card">
+            <h3>Keys stay on your machine</h3>
+            <p>API keys live in <code>~/.kd_ai/keys.env</code> (mode 600). OpenCode config is also written mode 600. No accounts, no telemetry, no middleman server.</p>
+          </article>
+          <article class="card">
+            <h3>Health checks &amp; limits</h3>
+            <p><code>kd_ai doctor</code> diagnoses dependencies, keys, config and provider health. Live rate-limit headers and OpenRouter usage are shown in both the TUI dashboard and the GUI.</p>
+          </article>
+          <article class="card">
+            <h3>Script &amp; agent friendly</h3>
+            <p><code>kd_ai status --json</code> emits machine-readable status for scripts and AI agents. The design system is documented in plain text (<code>DESIGN.md</code>) for humans and coding agents alike.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screenshots -->
+    <section id="screenshots" aria-labelledby="shots-heading">
+      <div class="wrap">
+        <h2 id="shots-heading">Screenshots</h2>
+        <p class="section-sub">The desktop app is fully responsive — from wide monitors down to phone widths — with big tap targets and solid, legible surfaces.</p>
+        <div class="shots">
+          <figure>
+            <img src="assets/models.png" width="1220" height="780" loading="lazy"
+                 alt="kd Free AI Models screen with provider chips, model list with context sizes, and details panel with limits and Set Active button">
+            <figcaption>Models — provider chips, global search, and one-click “Set Active in OpenCode”.</figcaption>
+          </figure>
+          <figure>
+            <img src="assets/keys.png" width="1220" height="780" loading="lazy"
+                 alt="kd Free AI API Keys screen with one card per free provider, signup links, masked keys and big Add free key buttons">
+            <figcaption>API Keys — one obvious button per provider, signup link on every card.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- Providers -->
+    <section id="providers" aria-labelledby="providers-heading">
+      <div class="wrap">
+        <h2 id="providers-heading">Supported free providers</h2>
+        <p class="section-sub">Every provider below offers a free tier with no credit card. Pollinations needs no key at all; the rest need a free signup key.</p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr><th scope="col">Provider</th><th scope="col">Free signup</th><th scope="col">Key env var</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Groq</td><td><a href="https://console.groq.com/keys" rel="noopener">console.groq.com/keys</a></td><td><code>GROQ_API_KEY</code></td></tr>
+              <tr><td>Google AI Studio</td><td><a href="https://aistudio.google.com/app/apikey" rel="noopener">aistudio.google.com/app/apikey</a></td><td><code>GOOGLE_API_KEY</code></td></tr>
+              <tr><td>OpenRouter</td><td><a href="https://openrouter.ai/settings/keys" rel="noopener">openrouter.ai/settings/keys</a></td><td><code>OPENROUTER_API_KEY</code></td></tr>
+              <tr><td>Felo</td><td><a href="https://openapi.felo.ai" rel="noopener">openapi.felo.ai</a></td><td><code>FELOTOKEN</code></td></tr>
+              <tr><td>Cerebras</td><td><a href="https://cloud.cerebras.ai" rel="noopener">cloud.cerebras.ai</a></td><td><code>CEREBRAS_API_KEY</code></td></tr>
+              <tr><td>Mistral</td><td><a href="https://console.mistral.ai/api-keys" rel="noopener">console.mistral.ai/api-keys</a></td><td><code>MISTRAL_API_KEY</code></td></tr>
+              <tr><td>NVIDIA NIM</td><td><a href="https://build.nvidia.com/settings/api-keys" rel="noopener">build.nvidia.com/settings/api-keys</a></td><td><code>NVIDIA_API_KEY</code></td></tr>
+              <tr><td>SambaNova</td><td><a href="https://cloud.sambanova.ai/apis" rel="noopener">cloud.sambanova.ai/apis</a></td><td><code>SAMBANOVA_API_KEY</code></td></tr>
+              <tr><td>HuggingFace</td><td><a href="https://huggingface.co/settings/tokens" rel="noopener">huggingface.co/settings/tokens</a></td><td><code>HF_TOKEN</code></td></tr>
+              <tr><td>Cloudflare Workers AI</td><td><a href="https://dash.cloudflare.com/profile/api-tokens" rel="noopener">dash.cloudflare.com/profile/api-tokens</a></td><td><code>CF_API_TOKEN</code></td></tr>
+              <tr><td>Pollinations</td><td>No sign-up needed</td><td><em>none</em></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Commands -->
+    <section aria-labelledby="commands-heading">
+      <div class="wrap">
+        <h2 id="commands-heading">Commands you&rsquo;ll actually use</h2>
+        <p class="section-sub">Four commands cover the whole flow. Everything else is one <code>kd_ai</code> dashboard menu away.</p>
+        <div class="commands">
+          <article class="cmd">
+            <h3>Easy setup</h3>
+            <p>Bind free providers, sync models, health-check — in one go.</p>
+            <pre><code>kd_ai easy</code></pre>
+          </article>
+          <article class="cmd">
+            <h3>Dashboard &amp; GUI</h3>
+            <p>Terminal menu with status, limits and model picker — or the desktop app.</p>
+            <pre><code>kd_ai
+kd_ai gui</code></pre>
+          </article>
+          <article class="cmd">
+            <h3>Refresh models</h3>
+            <p>Re-sync model lists from providers whenever they change.</p>
+            <pre><code>kd_ai sync</code></pre>
+          </article>
+          <article class="cmd">
+            <h3>Diagnose</h3>
+            <p>Dependencies, keys, config validity and provider health, explained.</p>
+            <pre><code>kd_ai doctor
+kd_ai status --json</code></pre>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section id="faq" aria-labelledby="faq-heading">
+      <div class="wrap">
+        <h2 id="faq-heading">Frequently asked questions</h2>
+        <p class="section-sub">Short answers, no marketing fog.</p>
+        <details>
+          <summary>Is kd_ai really free?</summary>
+          <p>Yes. kd_ai itself is open source, and it only configures providers/models that are completely free to use. Providers that require a prepaid balance are not supported, and for OpenRouter and Felo only <code>:free</code> models are synced into OpenCode.</p>
+        </details>
+        <details>
+          <summary>Do I need a credit card for the AI providers?</summary>
+          <p>No. kd_ai guides you to free tiers that need no credit card — for example Groq, Google AI Studio, OpenRouter (<code>:free</code> models), Felo (<code>:free</code> models) and Pollinations. Run <code>kd_ai guide</code> inside the app for signup links and steps per provider.</p>
+        </details>
+        <details>
+          <summary>How do models show up in OpenCode?</summary>
+          <p>kd_ai setup (<code>kd_ai easy</code>) fetches each provider&rsquo;s real model list and writes the free chat models into OpenCode&rsquo;s config under <code>providers.&lt;id&gt;.models</code>. OpenCode then offers them in <code>/models</code> with no restart needed. Run <code>kd_ai sync</code> anytime to refresh the lists.</p>
+        </details>
+        <details>
+          <summary>Where are my API keys stored?</summary>
+          <p>In <code>~/.kd_ai/keys.env</code> with mode 600 permissions (owner read/write only). The OpenCode config that receives provider bindings is also written with mode 600.</p>
+        </details>
+        <details>
+          <summary>Which operating systems are supported?</summary>
+          <p>Linux and macOS. You need Rust (cargo), jq and curl to build, plus OpenCode itself. The installer prints exact install hints if a dependency is missing.</p>
+        </details>
+      </div>
+    </section>
+
+    <!-- CTA -->
+    <section aria-labelledby="cta-heading">
+      <div class="wrap">
+        <div class="cta-band">
+          <h2 id="cta-heading">Get free models working in OpenCode today</h2>
+          <p>One install command, three guided steps, and every free model shows up in <code>/models</code>. Star the repo if it saved you an afternoon of config wrangling.</p>
+          <div class="cta-row">
+            <a class="btn primary" href="https://github.com/sudu-mahaththaya/kd_ai" rel="noopener">Get kd_ai on GitHub</a>
+            <a class="btn" href="https://github.com/sudu-mahaththaya/kd_ai#easy-install--use-start-here" rel="noopener">Read the quick start</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site">
+    <div class="wrap footer-row">
+      <p style="margin:0">kd_ai — free AI models for OpenCode. Built with Rust. <span id="year">2026</span>.</p>
+      <nav aria-label="Footer navigation">
+        <a href="https://github.com/sudu-mahaththaya/kd_ai" rel="noopener">GitHub</a>
+        <a href="#how">How it works</a>
+        <a href="#providers">Providers</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var yearEl = document.getElementById('year');
+      if (yearEl) yearEl.textContent = new Date().getFullYear();
+      var btn = document.getElementById('copy-install');
+      var cmd = document.getElementById('install-cmd');
+      if (btn && cmd && navigator.clipboard) {
+        btn.addEventListener('click', function () {
+          navigator.clipboard.writeText(cmd.textContent.trim()).then(function () {
+            var old = btn.textContent;
+            btn.textContent = 'Copied ✓';
+            setTimeout(function () { btn.textContent = old; }, 1800);
+          }).catch(function () {});
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
