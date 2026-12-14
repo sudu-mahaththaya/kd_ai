@@ -150,6 +150,11 @@ fn provider_def(id: &str) -> Option<Def> {
             pkg: "@opencode/ai/providers/openai-compatible".to_string(),
             env: "GROQ_API_KEY",
         }),
+        "openrouter" => Some(Def {
+            base: "https://openrouter.ai/api/v1".to_string(),
+            pkg: "@opencode/ai/providers/openrouter".to_string(),
+            env: "OPENROUTER_API_KEY",
+        }),
         "kdx" => Some(Def {
             base: String::new(),
             pkg: "@opencode/ai/providers/openai-compatible".to_string(),
@@ -181,6 +186,20 @@ fn prompt_secret() -> String {
     {
         prompt_read()
     }
+}
+
+fn curl_status_method(url: &str, headers: &[(&str, String)], head: bool) -> u16 {
+    let mut cmd = Command::new("curl");
+    cmd.arg("-s").arg("-m").arg("10").arg("-o").arg("/dev/null").arg("-w").arg("%{http_code}");
+    if head {
+        cmd.arg("-I");
+    }
+    for (k, v) in headers {
+        cmd.arg("-H").arg(format!("{}: {}", k, v));
+    }
+    cmd.arg(url);
+    let out = run(&mut cmd);
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
 }
 
 fn curl_status(url: &str, headers: &[(&str, String)]) -> u16 {
@@ -255,9 +274,23 @@ fn check_provider(id: &str) -> bool {
             None => return false,
         };
         let url = format!("{}/models", base.trim_end_matches('/'));
-        let s1 = curl_status(&url, &[("Authorization", format!("Bearer {}", key))]);
+        let bearer = [("Authorization", format!("Bearer {}", key))];
+        let apikey = [("x-api-key", key.clone())];
+        // Fast path: HEAD (avoids downloading large model lists).
+        let hs = curl_status_method(&url, &bearer, true);
+        if hs / 100 == 2 {
+            return true;
+        }
+        if hs == 401 || hs == 403 {
+            let hs2 = curl_status_method(&url, &apikey, true);
+            if hs2 / 100 == 2 {
+                return true;
+            }
+        }
+        // Fallback: GET (covers providers without HEAD support).
+        let s1 = curl_status(&url, &bearer);
         let status = if s1 == 401 || s1 == 403 {
-            let s2 = curl_status(&url, &[("x-api-key", key.clone())]);
+            let s2 = curl_status(&url, &apikey);
             if s2 != 401 && s2 != 403 {
                 s2
             } else {
@@ -272,13 +305,23 @@ fn check_provider(id: &str) -> bool {
 }
 
 fn collect_statuses() -> Vec<(String, bool)> {
-    provider_entries()
-        .into_iter()
-        .map(|(id, _, _)| {
-            let ok = check_provider(&id);
-            (id, ok)
-        })
-        .collect()
+    let entries = provider_entries();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|(id, _, _)| {
+                let id = id.clone();
+                scope.spawn(move || {
+                    let ok = check_provider(&id);
+                    (id, ok)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| ("?".to_string(), false)))
+            .collect()
+    })
 }
 
 /// First model id advertised by a provider's /models endpoint.
@@ -303,58 +346,470 @@ fn first_model_id(id: &str) -> Option<String> {
     None
 }
 
-/// Arrow-key selectable list UI. Returns the selected item, or None on Esc.
-fn tui_select(items: Vec<String>) -> Option<String> {
-    use crossterm::event::{self, Event, KeyCode};
-    use ratatui::widgets::Paragraph;
-
-    if items.is_empty() {
-        return None;
+/// All model ids advertised by a provider's /models endpoint (may be empty).
+fn fetch_models(id: &str) -> Vec<String> {
+    for (pid, base, envn) in provider_entries() {
+        if pid != id {
+            continue;
+        }
+        let key = match load_key(&envn) {
+            Some(k) => k,
+            None => return Vec::new(),
+        };
+        let url = format!("{}/models", base.trim_end_matches('/'));
+        let body = match curl_get(&url, &key) {
+            Some(b) => b,
+            None => return Vec::new(),
+        };
+        if !body.trim_start().starts_with('{') {
+            return Vec::new();
+        }
+        let out = jq_stdin(r#".data[]?.id // empty"#, &body);
+        return out.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     }
+    Vec::new()
+}
+
+/// First line of `jq -r <filter>` on `body`, split on tabs.
+fn jq_tsv_first(filter: &str, body: &str) -> Vec<String> {
+    let out = jq_stdin(filter, body);
+    match out.lines().next() {
+        Some(line) => line.split('\t').map(|s| s.trim().to_string()).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// OpenRouter usage line + progress fraction (None fraction = no hard limit).
+fn openrouter_usage() -> Option<(String, Option<f64>)> {
+    let key = load_key("OPENROUTER_API_KEY")?;
+    let auth_body = curl_get("https://openrouter.ai/api/v1/auth/key", &key)?;
+    let a = jq_tsv_first(r#".data | [.usage, (.limit // ""), .is_free_tier] | @tsv"#, &auth_body);
+    let credits_body = curl_get("https://openrouter.ai/api/v1/credits", &key).unwrap_or_default();
+    let c = jq_tsv_first(r#".data | [.total_usage, .total_credits] | @tsv"#, &credits_body);
+    let usage: f64 = c.first().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let total: f64 = c.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let limit: f64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let free = a.get(2).map(|s| s == "true").unwrap_or(false);
+    let cap = if limit > 0.0 { limit } else { total };
+    if cap > 0.0 {
+        let frac = (usage / cap).clamp(0.0, 1.0);
+        Some((format!("${:.4} / ${:.2}{}", usage, cap, if free { " (free tier)" } else { "" }), Some(frac)))
+    } else if free {
+        Some((format!("${:.4} used • free tier • no spending limit", usage), None))
+    } else {
+        Some((format!("${:.4} used", usage), None))
+    }
+}
+
+fn progress_bar(frac: f64, width: usize) -> String {
+    let f = frac.clamp(0.0, 1.0);
+    let filled = (f * width as f64).round() as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+// ---------- TUI dashboard ----------
+
+#[derive(Clone, PartialEq)]
+enum Screen {
+    Main,
+    Providers,
+    Models(String),
+    Add,
+}
+
+enum UiMsg {
+    Data(String, Vec<(String, bool)>, Option<(String, Option<f64>)>),
+    Key(crossterm::event::KeyEvent),
+}
+
+enum DashAction {
+    Quit,
+    Add(String),
+    Check,
+    Doctor,
+    Install,
+    Monitor,
+}
+
+fn current_model_name() -> String {
+    ensure_opencode_config();
+    let m = jq(&["-r", r#".model // "none""#]);
+    let m = m.trim().to_string();
+    if m.is_empty() { "none".to_string() } else { m }
+}
+
+type DashData = (String, Vec<(String, bool)>, Option<(String, Option<f64>)>);
+
+fn refresh_dashboard_data() -> DashData {
+    let cur = current_model_name();
+    let statuses = collect_statuses();
+    let usage = if load_key("OPENROUTER_API_KEY").is_some() {
+        openrouter_usage()
+    } else {
+        None
+    };
+    (cur, statuses, usage)
+}
+
+/// Run the TUI until an action that needs the plain terminal. Model selection
+/// happens inside the TUI; Add/Check/Doctor/Install/Monitor exit the TUI.
+fn tui_run(initial: Screen) -> DashAction {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+    use ratatui::layout::{Constraint, Direction, Layout};
+    use ratatui::style::{Modifier, Style};
+    use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+
+    let main_items: Vec<String> = [
+        "Use provider / choose model…",
+        "Add provider…",
+        "Refresh status (check providers)",
+        "Doctor (diagnose)",
+        "Install (copy binary to ~/.local/bin)",
+        "Monitor (auto-switch when a provider fails)",
+        "Quit",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let mut screen = initial;
+    let mut sel_main: usize = 0;
+    let mut sel_prov: usize = 0;
+    let mut sel_model: usize = 0;
+    let mut sel_add: usize = 0;
+    let mut models_cache: Vec<String> = Vec::new();
+    let mut filter = String::new();
+    let mut filtering = false;
+    let mut cur_model = "…".to_string();
+    let mut statuses: Vec<(String, bool)> = Vec::new();
+    let mut or_usage: Option<(String, Option<f64>)> = None;
+    let mut data_loaded = false;
+    let (tx, rx) = std::sync::mpsc::channel::<UiMsg>();
+    {
+        let tx_data = tx.clone();
+        std::thread::spawn(move || {
+            let d = refresh_dashboard_data();
+            let _ = tx_data.send(UiMsg::Data(d.0, d.1, d.2));
+        });
+        let tx_input = tx.clone();
+        std::thread::spawn(move || loop {
+            match event::read() {
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
+                    if tx_input.send(UiMsg::Key(k)).is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        });
+    }
+
     let mut terminal = ratatui::init();
-    let mut selected: usize = 0;
-    let result = loop {
+    let action = loop {
         terminal
             .draw(|f| {
-                let text = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| if i == selected { format!("› {}", item) } else { format!("  {}", item) })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let p = Paragraph::new(text);
-                f.render_widget(p, f.area());
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(13),
+                        Constraint::Min(0),
+                        Constraint::Length(1),
+                    ])
+                    .split(f.area());
+
+                // ----- header -----
+                let mut header = String::from("kd_ai — free AI providers for OpenCode\n");
+                header.push_str(&format!("current model: {}\n\n", cur_model));
+                match &screen {
+                    Screen::Models(pid) => {
+                        let n = models_cache.len();
+                        header.push_str(&format!("provider: {}\n", pid));
+                        header.push_str(&format!("models: {} (/)", n));
+                        if !filter.is_empty() {
+                            header.push_str(&format!("  filter: \"{}\"", filter));
+                        }
+                        if filtering {
+                            header.push_str("  [typing filter — Enter done, Esc clear]");
+                        }
+                        header.push('\n');
+                    }
+                    _ => {
+                        if !data_loaded {
+                            header.push_str("checking providers… (loading status + limits)\n");
+                        } else if statuses.is_empty() {
+                            header.push_str("providers: none configured (Add provider…)\n");
+                        } else {
+                            for (id, ok) in &statuses {
+                                header.push_str(&format!(
+                                    "  {} {}\n",
+                                    id,
+                                    if *ok { "[OK]     available" } else { "[FAIL]   unavailable" }
+                                ));
+                            }
+                        }
+                        if let Some((line, frac)) = &or_usage {
+                            header.push_str(&format!("openrouter usage: {}\n", line));
+                            if let Some(fr) = frac {
+                                header.push_str(&format!(
+                                    "  [{}] {:.0}%\n",
+                                    progress_bar(*fr, 30),
+                                    fr * 100.0
+                                ));
+                            }
+                        }
+                    }
+                }
+                let title = match &screen {
+                    Screen::Main => " kd_ai dashboard ",
+                    Screen::Providers => " choose provider ",
+                    Screen::Models(pid) => pid.as_str(),
+                    Screen::Add => " add provider ",
+                };
+                let block = Block::default().borders(Borders::ALL).title(title.to_string());
+                f.render_widget(Paragraph::new(header).block(block), chunks[0]);
+
+                // ----- list -----
+                let (items, sel): (Vec<String>, usize) = match &screen {
+                    Screen::Main => (main_items.clone(), sel_main),
+                    Screen::Providers => {
+                        if statuses.is_empty() {
+                            (vec!["(none configured — Add provider first)".to_string()], 0)
+                        } else {
+                            (
+                                statuses
+                                    .iter()
+                                    .map(|(id, ok)| {
+                                        format!("{}  [{}]", id, if *ok { "OK" } else { "FAIL" })
+                                    })
+                                    .collect(),
+                                sel_prov,
+                            )
+                        }
+                    }
+                    Screen::Models(_) => {
+                        let flt = filter.to_lowercase();
+                        let v: Vec<String> = models_cache
+                            .iter()
+                            .filter(|m| flt.is_empty() || m.to_lowercase().contains(&flt))
+                            .cloned()
+                            .collect();
+                        if v.is_empty() {
+                            (vec!["(no models)".to_string()], 0)
+                        } else {
+                            let sel = sel_model.min(v.len() - 1);
+                            (v, sel)
+                        }
+                    }
+                    Screen::Add => {
+                        let v: Vec<String> = known_provider_ids()
+                            .iter()
+                            .map(|id| match provider_def(id) {
+                                Some(d) => {
+                                    let base = if d.base.is_empty() { "prompted".to_string() } else { d.base.clone() };
+                                    format!("{} — {} ({})", id, base, d.env)
+                                }
+                                None => id.clone(),
+                            })
+                            .collect();
+                        (v, sel_add)
+                    }
+                };
+                let mut state = ListState::default();
+                if !items.is_empty() {
+                    state.select(Some(sel.min(items.len() - 1)));
+                }
+                let list = List::new(
+                    items
+                        .iter()
+                        .map(|s| ListItem::new(s.clone()))
+                        .collect::<Vec<_>>(),
+                )
+                .block(Block::default().borders(Borders::ALL))
+                .highlight_symbol("› ")
+                .highlight_style(Style::default().add_modifier(Modifier::BOLD));
+                f.render_stateful_widget(list, chunks[1], &mut state);
+
+                // ----- footer -----
+                let footer = match &screen {
+                    Screen::Models(_) if filtering => {
+                        "type to filter • Enter done • Esc clear filter".to_string()
+                    }
+                    _ => "↑/k up • ↓/j down • PgUp/PgDn • Enter select • Esc back • q quit"
+                        .to_string(),
+                };
+                f.render_widget(Paragraph::new(footer), chunks[2]);
             })
             .expect("draw failed");
-        if let Ok(Event::Key(key)) = event::read() { match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                if selected < items.len() - 1 {
-                    selected += 1;
+
+        let key = match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(UiMsg::Data(m, st, ou)) => {
+                cur_model = m;
+                statuses = st;
+                or_usage = ou;
+                data_loaded = true;
+                continue;
+            }
+            Ok(UiMsg::Key(k)) => k,
+            Err(_) => continue,
+        };
+
+        // ----- filter typing (models screen) -----
+        if filtering {
+            match key.code {
+                KeyCode::Char(c) => {
+                    filter.push(c);
+                    sel_model = 0;
+                }
+                KeyCode::Backspace => {
+                    filter.pop();
+                    sel_model = 0;
+                }
+                KeyCode::Enter => filtering = false,
+                KeyCode::Esc => {
+                    filter.clear();
+                    filtering = false;
+                    sel_model = 0;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match &screen {
+            Screen::Main => match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => break DashAction::Quit,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if sel_main + 1 < main_items.len() {
+                        sel_main += 1;
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => sel_main = sel_main.saturating_sub(1),
+                KeyCode::PageDown => {
+                    sel_main = (sel_main + 5).min(main_items.len() - 1);
+                }
+                KeyCode::PageUp => sel_main = sel_main.saturating_sub(5),
+                KeyCode::Enter => match sel_main {
+                    0 => screen = Screen::Providers,
+                    1 => screen = Screen::Add,
+                    2 => break DashAction::Check,
+                    3 => break DashAction::Doctor,
+                    4 => break DashAction::Install,
+                    5 => break DashAction::Monitor,
+                    _ => break DashAction::Quit,
+                },
+                _ => {}
+            },
+            Screen::Providers => match key.code {
+                KeyCode::Esc => screen = Screen::Main,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if sel_prov + 1 < statuses.len() {
+                        sel_prov += 1;
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => sel_prov = sel_prov.saturating_sub(1),
+                KeyCode::PageDown => {
+                    if !statuses.is_empty() {
+                        sel_prov = (sel_prov + 10).min(statuses.len() - 1);
+                    }
+                }
+                KeyCode::PageUp => sel_prov = sel_prov.saturating_sub(10),
+                KeyCode::Enter => {
+                    if let Some((id, _)) = statuses.get(sel_prov).cloned() {
+                        models_cache = fetch_models(&id);
+                        filter.clear();
+                        sel_model = 0;
+                        screen = Screen::Models(id);
+                    }
+                }
+                _ => {}
+            },
+            Screen::Models(pid) => {
+                let flt = filter.to_lowercase();
+                let filtered: Vec<String> = models_cache
+                    .iter()
+                    .filter(|m| flt.is_empty() || m.to_lowercase().contains(&flt))
+                    .cloned()
+                    .collect();
+                match key.code {
+                    KeyCode::Esc => screen = Screen::Providers,
+                    KeyCode::Char('/') => filtering = true,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        if sel_model + 1 < filtered.len() {
+                            sel_model += 1;
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        sel_model = sel_model.saturating_sub(1);
+                    }
+                    KeyCode::PageDown => {
+                        if !filtered.is_empty() {
+                            sel_model = (sel_model + 15).min(filtered.len() - 1);
+                        }
+                    }
+                    KeyCode::PageUp => sel_model = sel_model.saturating_sub(15),
+                    KeyCode::Home => sel_model = 0,
+                    KeyCode::End => {
+                        if !filtered.is_empty() {
+                            sel_model = filtered.len() - 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(mid) = filtered.get(sel_model).cloned() {
+                            cur_model = set_model(pid, &mid);
+                            screen = Screen::Main;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                selected = selected.saturating_sub(1);
+            Screen::Add => {
+                let ids = known_provider_ids();
+                match key.code {
+                    KeyCode::Esc => screen = Screen::Main,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        if sel_add + 1 < ids.len() {
+                            sel_add += 1;
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => sel_add = sel_add.saturating_sub(1),
+                    KeyCode::Enter => {
+                        if let Some(id) = ids.get(sel_add).cloned() {
+                            break DashAction::Add(id);
+                        }
+                    }
+                    _ => {}
+                }
             }
-            KeyCode::Enter => break Some(items.into_iter().nth(selected).unwrap()),
-            KeyCode::Esc => break None,
-            _ => {}
-        } }
+        }
     };
     ratatui::restore();
-    result
+    action
+}
+
+/// Dashboard entry point: re-enter the TUI after each terminal action.
+fn cmd_dashboard(initial: Screen) {
+    let mut screen = initial;
+    loop {
+        match tui_run(screen) {
+            DashAction::Quit => break,
+            DashAction::Add(id) => cmd_add(&id),
+            DashAction::Check => cmd_check(),
+            DashAction::Doctor => {
+                let _ = cmd_doctor();
+            }
+            DashAction::Install => cmd_install(),
+            DashAction::Monitor => cmd_monitor(30),
+        }
+        screen = Screen::Main;
+    }
 }
 
 fn known_provider_ids() -> Vec<String> {
-    ["felo", "chutes", "google", "groq", "kdx"]
+    ["felo", "chutes", "google", "groq", "openrouter", "kdx"]
         .iter()
         .map(|s| s.to_string())
-        .collect()
-}
-
-fn configured_provider_ids() -> Vec<String> {
-    provider_entries()
-        .into_iter()
-        .map(|(id, _, _)| id)
         .collect()
 }
 
@@ -365,7 +820,7 @@ fn cmd_add(id: &str) {
         Some(d) => d,
         None => {
             eprintln!("unknown provider: {}", id);
-            eprintln!("known providers: felo chutes google groq kdx");
+            eprintln!("known providers: felo chutes google groq openrouter kdx");
             std::process::exit(1);
         }
     };
@@ -400,7 +855,7 @@ fn cmd_add(id: &str) {
 
 /// Add every known provider whose API key is already available.
 fn cmd_setup() {
-    let ids = ["felo", "chutes", "google", "groq", "kdx"];
+    let ids = ["felo", "chutes", "google", "groq", "openrouter", "kdx"];
     for id in ids {
         if let Some(def) = provider_def(id) {
             if !def.base.is_empty() && load_key(def.env).is_some() {
@@ -434,6 +889,16 @@ fn cmd_list() {
     print!("{}", out);
 }
 
+/// Set active model in the OpenCode config. Returns the model ref.
+fn set_model(id: &str, mid: &str) -> String {
+    ensure_opencode_config();
+    let m = format!("{}/{}", id, mid);
+    let args: Vec<&str> = vec!["--arg", "m", &m, r#".model = $m"#];
+    let out = jq(&args);
+    write_opencode_config(&out);
+    m
+}
+
 fn cmd_use(id: &str) {
     ensure_opencode_config();
     let exists = jq(&["-r", "--arg", "id", id, r#".providers[$id] != null"#]);
@@ -442,12 +907,36 @@ fn cmd_use(id: &str) {
         std::process::exit(1);
     }
     let mid = first_model_id(id).unwrap_or_else(|| "default".to_string());
-    let m = format!("{}/{}", id, mid);
-    let mut args: Vec<&str> = vec!["--arg", "m", &m];
-    args.push(r#".model = $m"#);
-    let out = jq(&args);
-    write_opencode_config(&out);
-    println!("active model set to {}", m);
+    println!("active model set to {}", set_model(id, &mid));
+}
+
+fn cmd_use_model(id: &str, mid: &str) {
+    ensure_opencode_config();
+    let exists = jq(&["-r", "--arg", "id", id, r#".providers[$id] != null"#]);
+    if !exists.trim().eq("true") {
+        eprintln!("unknown provider: {}", id);
+        std::process::exit(1);
+    }
+    println!("active model set to {}", set_model(id, mid));
+}
+
+fn cmd_models(id: Option<&str>) {
+    match id {
+        Some(pid) => {
+            for m in fetch_models(pid) {
+                println!("{}/{}", pid, m);
+            }
+        }
+        None => {
+            for (pid, _, _) in provider_entries() {
+                let ms = fetch_models(&pid);
+                println!("{}: {} models", pid, ms.len());
+                for m in ms.iter().take(5) {
+                    println!("    {}/{}", pid, m);
+                }
+            }
+        }
+    }
 }
 
 fn cmd_keys() {
@@ -535,7 +1024,7 @@ fn cmd_install() {
     for dep in ["jq", "curl", "opencode"] {
         println!("  {}: {}", dep, if which(dep) { "found" } else { "NOT FOUND" });
     }
-    let has_keys = ["felo", "chutes", "google", "groq"].iter().any(|id| {
+    let has_keys = ["felo", "chutes", "google", "groq", "openrouter"].iter().any(|id| {
         provider_def(id).map(|d| load_key(d.env).is_some()).unwrap_or(false)
     });
     if has_keys {
@@ -550,7 +1039,7 @@ fn cmd_install() {
 }
 
 /// Diagnose dependencies, key storage, config validity and provider health.
-fn cmd_doctor() {
+fn cmd_doctor() -> bool {
     ensure_opencode_config();
     let mut ok_all = true;
     let mut check = |label: &str, ok: bool, hint: &str| {
@@ -572,7 +1061,7 @@ fn cmd_doctor() {
             check("keys file permissions 600", mode == 0o600, &format!("(mode {:o})", mode));
         }
         let names: Vec<String> = load_keys_file().into_iter().map(|(k, _)| k).collect();
-        for id in ["felo", "chutes", "google", "groq", "kdx"] {
+        for id in ["felo", "chutes", "google", "groq", "openrouter", "kdx"] {
             if let Some(def) = provider_def(id) {
                 let has = names.iter().any(|n| n == def.env) || env::var(def.env).is_ok();
                 println!("[{}] key {} ({})", if has { "PASS" } else { "WARN" }, def.env, id);
@@ -590,25 +1079,26 @@ fn cmd_doctor() {
     if !entries.is_empty() {
         cmd_check();
     }
-    if !ok_all {
-        std::process::exit(1);
+    if ok_all {
+        println!("doctor: all checks passed");
     }
-    println!("doctor: all checks passed");
+    ok_all
 }
 
 fn help() {
     println!("kd_ai - manage free AI provider keys and OpenCode bindings");
     println!("commands:");
-    println!("  kd_ai            open a menu (add, check, list, use, keys, monitor, setup)");
-    println!("  kd_ai add [id]  add provider (ids: felo chutes google groq kdx; arrow-key menu if omitted)");
-    println!("  kd_ai setup     add all known providers whose keys are available");
-    println!("  kd_ai check     test each configured provider");
-    println!("  kd_ai list      list configured providers");
-    println!("  kd_ai use [id] set active model to <id>/<first model id> (arrow-key menu if omitted)");
-    println!("  kd_ai keys      list stored API key env var names");
-    println!("  kd_ai monitor [s]  loop: check providers and switch when current fails (default 30s)");
-    println!("  kd_ai install     install binary to ~/.local/bin, then setup + check");
-    println!("  kd_ai doctor      diagnose deps, keys, config and provider health");
+    println!("  kd_ai             open the dashboard (status, limits, menus)");
+    println!("  kd_ai add [id]   add provider (ids: felo chutes google groq openrouter kdx)");
+    println!("  kd_ai setup      add all known providers whose keys are available");
+    println!("  kd_ai check      test each configured provider");
+    println!("  kd_ai list       list configured providers");
+    println!("  kd_ai models [id] list models (all providers, or one provider)");
+    println!("  kd_ai use [id] [model]  pick provider + model in the dashboard, or set directly");
+    println!("  kd_ai keys       list stored API key env var names");
+    println!("  kd_ai monitor [s] loop: check providers and switch when current fails (default 30s)");
+    println!("  kd_ai install    install binary to ~/.local/bin, then setup + check");
+    println!("  kd_ai doctor     diagnose deps, keys, config and provider health");
 }
 
 fn main() {
@@ -617,75 +1107,42 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        cmd_menu();
+        cmd_dashboard(Screen::Main);
         return;
     }
     match args[1].as_str() {
         "add" => {
             if args.len() < 3 {
-                if let Some(id) = tui_select(known_provider_ids()) {
-                    cmd_add(&id);
-                }
+                cmd_dashboard(Screen::Add);
                 return;
             }
             cmd_add(&args[2]);
         }
         "check" => cmd_check(),
         "list" => cmd_list(),
+        "models" => cmd_models(args.get(2).map(|s| s.as_str())),
         "use" => {
             if args.len() < 3 {
-                if let Some(id) = tui_select(configured_provider_ids()) {
-                    cmd_use(&id);
-                }
+                cmd_dashboard(Screen::Providers);
                 return;
             }
-            cmd_use(&args[2]);
+            match args.get(3) {
+                Some(model) => cmd_use_model(&args[2], model),
+                None => cmd_use(&args[2]),
+            }
         }
         "keys" => cmd_keys(),
         "setup" => cmd_setup(),
         "install" => cmd_install(),
-        "doctor" => cmd_doctor(),
+        "doctor" => {
+            if !cmd_doctor() {
+                std::process::exit(1);
+            }
+        }
         "monitor" => {
             let interval: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30);
             cmd_monitor(interval);
         }
         _ => help(),
-    }
-}
-
-/// Main menu (shown when kd_ai is run with no arguments).
-fn cmd_menu() {
-    let items = vec![
-        "add".to_string(),
-        "check".to_string(),
-        "list".to_string(),
-        "use".to_string(),
-        "keys".to_string(),
-        "monitor".to_string(),
-        "setup".to_string(),
-        "install".to_string(),
-        "doctor".to_string(),
-    ];
-    if let Some(choice) = tui_select(items) {
-        match choice.as_str() {
-            "add" => {
-                if let Some(id) = tui_select(known_provider_ids()) {
-                    cmd_add(&id);
-                }
-            }
-            "check" => cmd_check(),
-            "list" => cmd_list(),
-            "use" => {
-                if let Some(id) = tui_select(configured_provider_ids()) {
-                    cmd_use(&id);
-                }
-            }
-            "keys" => cmd_keys(),
-            "monitor" => cmd_monitor(30),
-            "setup" => cmd_setup(),
-            "install" => cmd_install(),
-            "doctor" => cmd_doctor(),
-            _ => {}
-        }
     }
 }

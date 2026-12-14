@@ -20,10 +20,10 @@ if missing, and never overwrites existing keys.
 
 ## Commands
 
-- `kd_ai` (no args) — open a menu (arrow-key selectable): add, check, list,
-  use, keys, monitor, setup, install, doctor.
-- `kd_ai add [id]` — add a provider (ids: `felo`, `chutes`, `google`, `groq`,
-  `kdx`). Without an id an arrow-key menu of the known ids is shown.
+- `kd_ai` (no args) — open the **dashboard**: current model, per-provider
+  status (OK/FAIL), OpenRouter usage/limits, and menus for choosing a
+  provider + model, adding providers, check/doctor/install/monitor.
+- `kd_ai add [id]` — add a provider (ids: `felo`, `chutes`, `google`, `groq`, `openrouter`, `kdx`). Without an id the dashboard add screen is shown.
   Known providers get a default base URL. For `kdx` a base URL is prompted.
   The API key is read from the env var (e.g. `CHUTES_API_KEY`), from
   `~/.kd_ai/keys.env`, or prompted.
@@ -31,9 +31,10 @@ if missing, and never overwrites existing keys.
 - `kd_ai check` — probe each configured provider's `{base}/models` endpoint
   using its stored key; prints `OK`/`FAIL` per provider, plus a summary.
 - `kd_ai list` — list configured provider ids.
-- `kd_ai use [id]` — set the active model to the provider's first model
-  (resolved from the provider's `/models` endpoint), i.e. `<id>/<modelId>`.
-  Without an id an arrow-key menu of configured providers is shown.
+- `kd_ai use [id] [model]` — set the active model. With only an id it uses
+  the provider's first model; with a model id it uses that exact model.
+  Without an id it opens the dashboard model picker.
+- `kd_ai models [id]` — list models per provider, or all models of one provider.
 - `kd_ai keys` — list stored key env var names.
 - `kd_ai monitor [seconds]` — loop: check all providers, and when the
   currently active provider fails, switch to the first healthy one
@@ -44,14 +45,21 @@ if missing, and never overwrites existing keys.
   (presence + 600 permissions + which keys found), OpenCode config JSON
   validity, configured providers and their health. Exits non-zero on FAIL.
 
-## TUI usage
+## Dashboard (TUI)
 
-Running `kd_ai` with no arguments (or `kd_ai add` / `kd_ai use` without an
-id) opens a simple terminal menu:
+Just run `kd_ai`. The dashboard loads in the background and shows:
 
-- `j` / `↓` — move down, `k` / `↑` — move up
-- `Enter` — select the highlighted item
-- `Esc` — cancel
+- current active model
+- each configured provider with `[OK]` / `[FAIL]` availability
+- OpenRouter usage and limits (from `/auth/key` + `/credits`): spent amount,
+  progress bar when a cap exists, or "free tier • no spending limit"
+
+Keys:
+
+- `j` / `↓`, `k` / `↑`, `PgUp`/`PgDn`, `Home`/`End` — navigate (lists scroll)
+- `Enter` — open / select (in the model list: set it as the active model)
+- `/` in the model list — type to filter hundreds of models, `Enter` done, `Esc` clear
+- `Esc` — back, `q` — quit
 
 ## Provider defaults
 
@@ -61,9 +69,12 @@ id) opens a simple terminal menu:
 | chutes  | `https://llm.chutes.ai/v1`                 | `@opencode/ai/providers/openai-compatible`     | `CHUTES_API_KEY`|
 | google  | `https://generativelanguage.googleapis.com/v1beta/openai` | `@opencode/ai/providers/openai-compatible` | `GOOGLE_API_KEY`|
 | groq    | `https://api.groq.com/openai/v1`           | `@opencode/ai/providers/openai-compatible`     | `GROQ_API_KEY` |
+| openrouter | `https://openrouter.ai/api/v1`          | `@opencode/ai/providers/openrouter`            | `OPENROUTER_API_KEY` |
 | kdx     | *(prompted)*                               | `@opencode/ai/providers/openai-compatible`     | `KDX_API_KEY`  |
 
-OpenRouter works through its native provider (`OPENROUTER_API_KEY` env var).
+Notes on limits: OpenRouter reports real usage/limits (shown in the
+dashboard). Other providers do not expose a simple usage endpoint, so kd_ai
+shows live availability + model lists for them and counts nothing locally.
 
 ## Quick start
 
