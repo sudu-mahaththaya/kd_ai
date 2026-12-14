@@ -56,6 +56,7 @@ struct ModelInfo {
 #[derive(Clone, Debug, PartialEq)]
 enum Tab {
     Home,
+    Search,
     Models,
     Keys,
     Guide,
@@ -65,12 +66,14 @@ enum Msg {
     ProviderData(String, bool, Vec<ModelInfo>, u64),
     Usage(Option<(String, Option<f64>)>),
     UpdateDone(bool, String),
+    LiveLimits(String, Vec<(String, String)>),
 }
 
 struct ProviderState {
     status: Option<bool>,
     models: Vec<ModelInfo>,
     latency_ms: Option<u64>,
+    live: Vec<(String, String)>,
 }
 
 // ---------------------------------------------------------------- storage
@@ -398,6 +401,47 @@ fn spawn_provider_fetch(def: &'static Def, key: String, keys: Vec<(String, Strin
             None => (false, Vec::new()),
         };
         let _ = tx.send(Msg::ProviderData(id, ok, models, t0.elapsed().as_millis() as u64));
+    });
+}
+
+/// Tiny real chat request to surface provider rate-limit response headers.
+fn spawn_live_limits(def: &'static Def, model: String, key: String, keys: Vec<(String, String)>, tx: Sender<Msg>) {
+    let url = sub_env(&format!("{}/chat/completions", def.base.trim_end_matches('/')), &keys);
+    let id = def.id.to_string();
+    std::thread::spawn(move || {
+        bump_usage(&id);
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+            "stream": false
+        })
+        .to_string();
+        let mut cmd = Command::new("curl");
+        cmd.arg("-s").arg("-i").arg("-m").arg("20").arg("-X").arg("POST");
+        if !key.is_empty() {
+            cmd.arg("-H").arg(format!("Authorization: Bearer {}", key));
+        }
+        cmd.arg("-H").arg("Content-Type: application/json").arg("-d").arg(&body).arg(&url);
+        let headers: Vec<(String, String)> = match cmd.output() {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let head = text.split("\r\n\r\n").next().unwrap_or("");
+                head.lines()
+                    .filter_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        let lk = k.trim().to_lowercase();
+                        if lk.contains("ratelimit") || lk.contains("rate-limit") || lk == "retry-after" {
+                            Some((k.trim().to_string(), v.trim().to_string()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        let _ = tx.send(Msg::LiveLimits(id, headers));
     });
 }
 
@@ -764,6 +808,7 @@ struct KdApp {
     fonts_set: bool,
     usage_local: LocalUsage,
     recents: Vec<String>,
+    search_all: String,
 }
 
 impl Default for KdApp {
@@ -791,6 +836,7 @@ impl Default for KdApp {
             fonts_set: false,
             usage_local: load_usage(),
             recents: load_recents(),
+            search_all: String::new(),
         };
         refresh_all(keys, app.tx.clone());
         app
@@ -882,6 +928,35 @@ impl KdApp {
         });
     }
 
+    fn start_live_limits(&mut self) {
+        let def = self.def();
+        let model = self
+            .selected_model
+            .clone()
+            .or_else(|| self.state(def.id).and_then(|st| st.models.first().map(|m| m.id.clone())));
+        let Some(model) = model else {
+            self.message = Some(("Load models first (Refresh), then check live limits.".to_string(), false));
+            return;
+        };
+        if def.base.is_empty() {
+            self.message = Some(("This provider has no base URL yet (see Guide).".to_string(), false));
+            return;
+        }
+        let key = if def.env.is_empty() {
+            String::new()
+        } else {
+            match key_for(&self.keys, def.env) {
+                Some(k) => k,
+                None => {
+                    self.message = Some(("Add an API key first (API Keys tab).".to_string(), false));
+                    return;
+                }
+            }
+        };
+        self.message = Some((format!("Checking live limits via {}…", model), true));
+        spawn_live_limits(def, model, key, self.keys.clone(), self.tx.clone());
+    }
+
     fn test_connection(&mut self, candidate: String) {
         let def = self.def();
         if candidate.is_empty() {
@@ -909,6 +984,21 @@ impl eframe::App for KdApp {
         // drain background results
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::LiveLimits(id, headers) => {
+                    let n = headers.len();
+                    if let Some(st) = self.states.get_mut(&id) {
+                        st.live = headers;
+                    }
+                    self.usage_local = load_usage();
+                    self.message = Some((
+                        if n > 0 {
+                            format!("Live limits updated ({} headers)", n)
+                        } else {
+                            "No rate-limit headers returned by this provider".to_string()
+                        },
+                        n > 0,
+                    ));
+                }
                 Msg::ProviderData(id, ok, models, latency) => {
                     let n = models.len();
                     if self.test_pending.as_deref() == Some(id.as_str()) {
@@ -923,7 +1013,8 @@ impl eframe::App for KdApp {
                         ));
                     }
                     self.usage_local = load_usage();
-                    self.states.insert(id, ProviderState { status: Some(ok), models, latency_ms: Some(latency) });
+                    let old_live = self.states.get(&id).map(|st| st.live.clone()).unwrap_or_default();
+                    self.states.insert(id, ProviderState { status: Some(ok), models, latency_ms: Some(latency), live: old_live });
                 }
                 Msg::Usage(u) => self.or_usage = u,
                 Msg::UpdateDone(ok, tail) => {
@@ -966,6 +1057,7 @@ impl eframe::App for KdApp {
                                 let items = [
                                     ("Home", Tab::Home),
                                     ("Providers & Models", Tab::Models),
+                                    ("Search", Tab::Search),
                                     ("Add API Key", Tab::Keys),
                                     ("Guide", Tab::Guide),
                                 ];
@@ -1185,6 +1277,7 @@ impl eframe::App for KdApp {
 
                 match self.tab.clone() {
                     Tab::Home => self.ui_home(ui),
+                    Tab::Search => self.ui_search(ui),
                     Tab::Models => self.ui_models(ui),
                     Tab::Keys => self.ui_keys(ui),
                     Tab::Guide => self.ui_guide(ui),
@@ -1556,7 +1649,7 @@ impl KdApp {
         clicked
     }
 
-    fn model_details_widget(&mut self, ui: &mut Ui, models: &[ModelInfo], def: &Def, status_opt: Option<bool>, latency_ms: Option<u64>) -> Option<String> {
+    fn model_details_widget(&mut self, ui: &mut Ui, models: &[ModelInfo], def: &Def, status_opt: Option<bool>, latency_ms: Option<u64>, live: &[(String, String)]) -> Option<String> {
         let mut clicked: Option<String> = None;
         glass_card(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1670,6 +1763,18 @@ impl KdApp {
                     if !extra_specs.is_empty() {
                         ui.label(mono(extra_specs.join(" · "), 11.0, C_MUTED));
                     }
+                    if !live.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("LIVE HEADERS").size(11.0).strong().color(C_OUTLINE));
+                        for (k, v) in live {
+                            ui.horizontal(|ui| {
+                                ui.label(mono(k.clone(), 11.0, C_MUTED));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(mono(v.clone(), 11.0, C_TEXT));
+                                });
+                            });
+                        }
+                    }
                     if self.current_model == format!("{}/{}", def.id, m.id) {
                         ui.add_space(4.0);
                         ui.label(RichText::new("✓ active in OpenCode").color(C_GREEN).strong());
@@ -1700,6 +1805,10 @@ impl KdApp {
                     {
                         clicked = Some(format!("\u{1}copy:{}", m.id));
                     }
+                    ui.add_space(6.0);
+                    if pill_secondary(ui, "Check live limits") {
+                        clicked = Some("\u{1}live".to_string());
+                    }
                 }
                 None => {
                     ui.vertical_centered(|ui| {
@@ -1714,6 +1823,136 @@ impl KdApp {
         clicked
     }
 
+    fn ui_search(&mut self, ui: &mut Ui) {
+        let mut total_loaded = 0usize;
+        let mut loaded_providers = 0usize;
+        for d in DEFS {
+            if let Some(st) = self.state(d.id) {
+                if st.status.is_some() {
+                    loaded_providers += 1;
+                    total_loaded += st.models.len();
+                }
+            }
+        }
+        ui.label(head("Search all models", 18.0, C_TEXT));
+        ui.label(
+            RichText::new(format!(
+                "Across {} loaded providers · {} models (press Refresh to load more)",
+                loaded_providers, total_loaded
+            ))
+            .size(12.0)
+            .color(C_MUTED),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🔍").size(13.0).color(C_OUTLINE));
+            let fw = (ui.available_width() - 24.0).max(160.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_all)
+                    .hint_text("search every provider… e.g. llama, coder, gemini")
+                    .desired_width(fw)
+                    .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
+            );
+        });
+        ui.add_space(10.0);
+
+        struct Hit {
+            provider_idx: usize,
+            provider_id: String,
+            name: String,
+            id: String,
+            context: Option<u64>,
+        }
+        let q = self.search_all.trim().to_lowercase();
+        let mut hits: Vec<Hit> = Vec::new();
+        for (idx, def) in DEFS.iter().enumerate() {
+            let Some(st) = self.state(def.id) else { continue };
+            for m in &st.models {
+                if q.is_empty() {
+                    if hits.iter().filter(|h| h.provider_idx == idx).count() >= 5 {
+                        continue;
+                    }
+                } else if !(m.id.to_lowercase().contains(&q) || pretty_model_name(&m.id).to_lowercase().contains(&q)) {
+                    continue;
+                }
+                hits.push(Hit {
+                    provider_idx: idx,
+                    provider_id: def.id.to_string(),
+                    name: pretty_model_name(&m.id),
+                    id: m.id.clone(),
+                    context: m.context,
+                });
+            }
+        }
+
+        let mut goto: Option<(usize, String)> = None;
+        glass_card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if hits.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(head("No models match", 15.0, C_TEXT));
+                    ui.label(RichText::new("Try another search, or press Refresh to load providers.").size(12.0).color(C_MUTED));
+                    ui.add_space(24.0);
+                });
+                return;
+            }
+            ScrollArea::vertical().id_salt("search_results").max_height(520.0).show(ui, |ui| {
+                let mut last_provider: Option<usize> = None;
+                for hit in &hits {
+                    if last_provider != Some(hit.provider_idx) {
+                        if last_provider.is_some() {
+                            ui.separator();
+                        }
+                        ui.label(
+                            RichText::new(hit.provider_id.to_uppercase())
+                                .size(11.0)
+                                .strong()
+                                .color(C_PRIMARY),
+                        );
+                        last_provider = Some(hit.provider_idx);
+                    }
+                    let is_current = self.current_model == format!("{}/{}", hit.provider_id, hit.id);
+                    let fill = if is_current {
+                        Color32::from_rgb(0x25, 0x2B, 0x2E)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    Frame::new()
+                        .fill(fill)
+                        .corner_radius(CornerRadius::same(0))
+                        .inner_margin(Margin::symmetric(16, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    let t = RichText::new(hit.name.clone())
+                                        .size(15.0)
+                                        .strong()
+                                        .color(if is_current { C_PRIMARY } else { C_TEXT });
+                                    if ui.selectable_label(false, t).clicked() {
+                                        goto = Some((hit.provider_idx, hit.id.clone()));
+                                    }
+                                    ui.label(mono(hit.id.clone(), 11.0, C_MUTED));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some(c) = hit.context {
+                                        ui.label(mono(format!("{} tok", fmt_num(c)), 11.0, C_OUTLINE));
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+        });
+        if let Some((idx, mid)) = goto {
+            self.selected = idx;
+            self.selected_model = Some(mid);
+            self.key_input.clear();
+            self.tab = Tab::Models;
+        }
+    }
+
     fn ui_models(&mut self, ui: &mut Ui) {
         ScrollArea::vertical().id_salt("models_page").show(ui, |ui| {
         let def = self.def();
@@ -1723,6 +1962,10 @@ impl KdApp {
             None => (None, Vec::new()),
         };
         let latency_ms = self.state(def.id).and_then(|s| s.latency_ms);
+        let live_snapshot: Vec<(String, String)> = self
+            .state(def.id)
+            .map(|st| st.live.clone())
+            .unwrap_or_default();
         let flt = self.search.to_lowercase();
         let filtered: Vec<ModelInfo> = models
             .iter()
@@ -1795,7 +2038,7 @@ impl KdApp {
         if ui.available_width() < 900.0 {
             clicked = self.model_list_widget(ui, &filtered, Some(260.0), has_key);
             ui.add_space(12.0);
-            if let Some(c2) = self.model_details_widget(ui, &models, def, status_opt, latency_ms) {
+            if let Some(c2) = self.model_details_widget(ui, &models, def, status_opt, latency_ms, live_snapshot.as_slice()) {
                 clicked = Some(c2);
             }
         } else {
@@ -1803,7 +2046,7 @@ impl KdApp {
                 if let Some(c1) = self.model_list_widget(&mut cols[0], &filtered, None, has_key) {
                     clicked = Some(c1);
                 }
-                if let Some(c2) = self.model_details_widget(&mut cols[1], &models, def, status_opt, latency_ms) {
+                if let Some(c2) = self.model_details_widget(&mut cols[1], &models, def, status_opt, latency_ms, live_snapshot.as_slice()) {
                     clicked = Some(c2);
                 }
             });
@@ -1815,6 +2058,8 @@ impl KdApp {
             } else if let Some(mid) = c.strip_prefix("\u{1}install:") {
                 self.selected_model = Some(mid.to_string());
                 self.do_install();
+            } else if c == "\u{1}live" {
+                self.start_live_limits();
             } else if c == "\u{1}addkey" {
                 self.tab = Tab::Keys;
             } else {
@@ -2219,6 +2464,7 @@ mod tests {
             ProviderState {
                 status: Some(true),
                 latency_ms: None,
+                live: Vec::new(),
                 models: vec![
                     ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: Some(4096), price_in: "0.01".into(), price_out: "0.02".into(), owned_by: "test".into() },
                     ModelInfo { id: "mixtral-test-8x7b".into(), context: Some(32_768), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new() },
@@ -2281,6 +2527,38 @@ mod tests {
         assert_eq!(harness.state().tab, Tab::Home);
         assert!(harness.query_by_label("OpenCode Profile").is_some());
 
+        // re-inject groq state (the save-key refresh above replaced it with a failed fetch)
+        harness.state_mut().states.insert(
+            "groq".to_string(),
+            ProviderState {
+                status: Some(true),
+                latency_ms: None,
+                live: Vec::new(),
+                models: vec![
+                    ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: Some(4096), price_in: "0.01".into(), price_out: "0.02".into(), owned_by: "test".into() },
+                ],
+            },
+        );
+        harness.step();
+        // nav: Search all providers -> type -> click result -> lands on Models
+        click_label(&mut harness, "Search");
+        assert_eq!(harness.state().tab, Tab::Search);
+        {
+            let inputs: Vec<_> = harness.get_all_by_role(egui::accesskit::Role::TextInput).collect();
+            assert_eq!(inputs.len(), 1, "one search input");
+            inputs[0].click();
+            inputs[0].type_text("llama");
+        }
+        harness.step();
+        click_label(&mut harness, "Llama Test 70B");
+        assert_eq!(harness.state().tab, Tab::Models);
+        assert_eq!(harness.state().def().id, "groq");
+        assert_eq!(harness.state().selected_model.as_deref(), Some("llama-test-70b"));
+
+        // inspector: check live limits starts a real probe
+        click_label(&mut harness, "Check live limits");
+        assert!(harness.state().message.as_ref().map(|(m, _)| m.contains("Checking live limits")).unwrap_or(false));
+
         drop(harness);
 
         // ---------- responsive: small windows still usable ----------
@@ -2292,6 +2570,7 @@ mod tests {
                 ProviderState {
                     status: Some(true),
                     latency_ms: None,
+                    live: Vec::new(),
                     models: vec![ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new() }],
                 },
             );
@@ -2328,6 +2607,7 @@ mod tests {
             ("home_760", 760.0, 600.0, false),
             ("keys_1220", 1220.0, 780.0, false),
             ("guide_1220", 1220.0, 780.0, false),
+            ("search_1220", 1220.0, 780.0, false),
         ] {
             let mut harness = Harness::builder()
                 .with_size(egui::Vec2::new(w, h))
@@ -2371,7 +2651,7 @@ mod tests {
                 }
                 harness.state_mut().states.insert(
                     def.id.to_string(),
-                    ProviderState { status: if n > 0 { Some(true) } else { None }, latency_ms: Some(380), models },
+                    ProviderState { status: if n > 0 { Some(true) } else { None }, latency_ms: Some(380), live: Vec::new(), models },
                 );
             }
             harness.state_mut().or_usage =
@@ -2388,6 +2668,9 @@ mod tests {
                 harness.state_mut().tab = Tab::Keys;
             } else if name.contains("guide") {
                 harness.state_mut().tab = Tab::Guide;
+            } else if name.contains("search") {
+                harness.state_mut().tab = Tab::Search;
+                harness.state_mut().search_all = "llama".to_string();
             }
             harness.step();
             harness.step();

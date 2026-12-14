@@ -33,10 +33,12 @@ if missing, and never overwrites existing keys.
 - `kd_ai check` — probe each configured provider's `{base}/models` endpoint
   using its stored key; prints `OK`/`FAIL` per provider, plus a summary.
 - `kd_ai list` — list configured provider ids.
-- `kd_ai use [id] [model]` — set the active model. With only an id it uses
-  the provider's first model; with a model id it uses that exact model.
+- `kd_ai use [id] [model] | <provider>/<model>` — set the active model.
   Without an id it opens the dashboard model picker.
+- `kd_ai recent` — list recently installed models (shared with the GUI).
 - `kd_ai models [id]` — list models per provider, or all models of one provider.
+- `kd_ai limits [id]` — probe live rate-limit headers with one tiny request
+  per provider (e.g. Groq remaining requests/tokens + reset times).
 - `kd_ai keys` — list stored key env var names.
 - `kd_ai guide [id]` — print free signup links + steps for getting API keys
   (all providers, or one).
@@ -86,7 +88,12 @@ Plus Jakarta Sans / Inter / JetBrains Mono fonts). Build/install with
   OpenCode profile card with copy-config; first-time setup banner when no keys
 - **Sidebar**: every provider with live status, model count, OpenRouter usage
 - **Providers & Models**: limits mini-cards (usage/models/max context),
-  search/filter, model details, **Set Active in OpenCode**, Copy Model ID
+  search/filter, model details (incl. max output/price/owner),
+  **Set Active in OpenCode**, Copy Model ID, **Check live limits**
+  (real rate-limit response headers from a tiny probe request)
+- **Search**: one query across every loaded provider's models, grouped
+  results, click to open that provider/model
+- **Recent** chips on Home + **Update** button in the top bar
 - **Add API Key**: provider picker, masked key field with show/hide,
   Test Connection, Save/Remove (stored in `~/.kd_ai/keys.env`, mode 600)
 - **Guide**: free signup link + steps + env var per provider, with copy button

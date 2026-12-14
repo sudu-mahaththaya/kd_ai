@@ -337,6 +337,94 @@ fn curl_get(url: &str, key: &str) -> Option<String> {
     }
 }
 
+/// POST JSON and return full response (headers + body, curl -i).
+fn curl_post_headers(url: &str, key: &str, body: &str) -> Option<String> {
+    let mut cmd = Command::new("curl");
+    cmd.arg("-s").arg("-i").arg("-m").arg("20").arg("-X").arg("POST");
+    if !key.is_empty() {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {}", key));
+    }
+    cmd.arg("-H").arg("Content-Type: application/json").arg("-d").arg(body).arg(url);
+    let out = run(&mut cmd);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn json_escape(x: &str) -> String {
+    x.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// First chat-suitable model of a provider (skips audio/embedding/tts).
+fn first_chat_model(id: &str) -> Option<String> {
+    let bad = ["whisper", "tts", "embed", "audio", "image", "guard"];
+    fetch_models(id)
+        .into_iter()
+        .find(|m| !bad.iter().any(|b| m.to_lowercase().contains(b)))
+}
+
+/// Probe live rate-limit headers with one tiny completion request.
+fn cmd_limits(id: Option<&str>) {
+    let entries = provider_entries();
+    let targets: Vec<(String, String, String)> = match id {
+        Some(pid) => entries
+            .into_iter()
+            .filter(|(p, _, _)| p == pid)
+            .collect(),
+        None => entries,
+    };
+    if targets.is_empty() {
+        println!("no providers configured (run kd_ai setup)");
+        return;
+    }
+    for (pid, base, envn) in &targets {
+        let Some(model) = first_chat_model(pid) else {
+            println!("{}: no chat model available", pid);
+            continue;
+        };
+        let key = if envn.is_empty() {
+            String::new()
+        } else {
+            match load_key(envn) {
+                Some(k) => k,
+                None => {
+                    println!("{}: no key", pid);
+                    continue;
+                }
+            }
+        };
+        bump_usage(pid);
+        let url = sub_env(&format!("{}/chat/completions", base.trim_end_matches('/')));
+        let body = format!(
+            "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"max_tokens\":1,\"stream\":false}}",
+            json_escape(&model)
+        );
+        println!("== {} ({}) ==", pid, model);
+        match curl_post_headers(&url, &key, &body) {
+            Some(text) => {
+                let head = text.split("\r\n\r\n").next().unwrap_or("");
+                let mut printed = false;
+                for line in head.lines() {
+                    let Some((k, v)) = line.split_once(':') else { continue };
+                    let lk = k.trim().to_lowercase();
+                    if lk.contains("ratelimit") || lk.contains("rate-limit") || lk == "retry-after" {
+                        println!("  {}: {}", k.trim(), v.trim());
+                        printed = true;
+                    }
+                }
+                if !printed {
+                    let status = head.lines().next().unwrap_or("");
+                    println!("  (no rate-limit headers; {})", status);
+                }
+            }
+            None => println!("  (request failed)"),
+        }
+    }
+}
+
 /// Run jq with the given filter, feeding it `input` on stdin.
 /// Returns an empty string on any jq error (non-JSON input, broken pipe, ...).
 fn jq_stdin(filter: &str, input: &str) -> String {
@@ -1712,6 +1800,7 @@ fn help() {
     println!("  kd_ai update     git pull + rebuild + reinstall (via install.sh --update)");
     println!("  kd_ai version    print kd_ai and kd Free AI versions");
     println!("  kd_ai recent     list recently installed models");
+    println!("  kd_ai limits [id] probe live rate-limit headers (tiny request per provider)");
 }
 
 fn main() {
@@ -1754,6 +1843,7 @@ fn main() {
             }
         }
         "recent" => cmd_recent(),
+        "limits" => cmd_limits(args.get(2).map(|s| s.as_str())),
         "keys" => cmd_keys(),
         "guide" => cmd_guide(args.get(2).map(|s| s.as_str())),
         "setup" => cmd_setup(),
