@@ -611,6 +611,7 @@ enum UiMsg {
 }
 
 enum DashAction {
+    Gui,
     Quit,
     Add(String),
     Check,
@@ -656,6 +657,7 @@ fn tui_run(initial: Screen) -> DashAction {
         "Refresh status (check providers)",
         "Doctor (diagnose)",
         "Install (copy binary to ~/.local/bin)",
+        "GUI app (kd Free AI)",
         "Monitor (auto-switch when a provider fails)",
         "Quit",
     ]
@@ -1084,7 +1086,8 @@ fn tui_run(initial: Screen) -> DashAction {
                     2 => break DashAction::Check,
                     3 => break DashAction::Doctor,
                     4 => break DashAction::Install,
-                    5 => break DashAction::Monitor,
+                    5 => break DashAction::Gui,
+                    6 => break DashAction::Monitor,
                     _ => break DashAction::Quit,
                 },
                 _ => {}
@@ -1176,11 +1179,34 @@ fn tui_run(initial: Screen) -> DashAction {
     action
 }
 
+/// Launch the kd Free AI GUI app (built with ./install.sh --gui).
+fn launch_gui() {
+    let mut candidates = vec![install_dir().join("kd_free_ai")];
+    if let Ok(d) = env::var("KD_AI_INSTALL_DIR") {
+        candidates.push(PathBuf::from(d).join("kd_free_ai"));
+    }
+    candidates.push(PathBuf::from("kd_free_ai"));
+    for c in &candidates {
+        let exists = if c.components().count() > 1 { c.exists() } else { which(&c.to_string_lossy()) };
+        if exists {
+            match Command::new(c).spawn() {
+                Ok(_) => {
+                    println!("launched {}", c.display());
+                    return;
+                }
+                Err(e) => eprintln!("failed to launch {}: {}", c.display(), e),
+            }
+        }
+    }
+    eprintln!("kd_free_ai GUI not found. Build it with: ./install.sh --gui");
+}
+
 /// Dashboard entry point: re-enter the TUI after each terminal action.
 fn cmd_dashboard(initial: Screen) {
     let mut screen = initial;
     loop {
         match tui_run(screen) {
+            DashAction::Gui => launch_gui(),
             DashAction::Quit => break,
             DashAction::Add(id) => cmd_add(&id),
             DashAction::Check => cmd_check(),
@@ -1492,6 +1518,7 @@ fn help() {
     println!("  kd_ai monitor [s] loop: check providers and switch when current fails (default 30s)");
     println!("  kd_ai install    install binary to ~/.local/bin, then setup + check");
     println!("  kd_ai doctor     diagnose deps, keys, config and provider health");
+    println!("  kd_ai gui        open the kd Free AI desktop app (./install.sh --gui)");
 }
 
 fn main() {
@@ -1528,6 +1555,7 @@ fn main() {
         "guide" => cmd_guide(args.get(2).map(|s| s.as_str())),
         "setup" => cmd_setup(),
         "install" => cmd_install(),
+        "gui" => launch_gui(),
         "doctor" => {
             if !cmd_doctor() {
                 std::process::exit(1);

@@ -11,6 +11,7 @@ CLI tool to manage free AI provider API keys and bind them into OpenCode.
 
 ```sh
 ./install.sh            # build + install to ~/.local/bin/kd_ai, then setup + check
+./install.sh --gui      # also build the kd Free AI desktop app (egui) + app-menu entry
 ./install.sh --uninstall
 ```
 
@@ -43,6 +44,7 @@ if missing, and never overwrites existing keys.
   (default interval 30s).
 - `kd_ai install` — copy the running binary to `~/.local/bin/kd_ai`
   (or `$KD_AI_INSTALL_DIR`), tighten key-file permissions, then setup + check.
+- `kd_ai gui` — launch the kd Free AI desktop app (needs `./install.sh --gui`).
 - `kd_ai doctor` — diagnose: `jq`/`curl`/`opencode` presence, keys file
   (presence + 600 permissions + which keys found), OpenCode config JSON
   validity, configured providers and their health. Exits non-zero on FAIL.
@@ -67,6 +69,20 @@ Keys:
 - `Enter` — open / select (in the model list: set it as the active model)
 - `/` in the model list — type to filter hundreds of models, `Enter` done, `Esc` clear
 - `Esc` — back, `q` — quit
+
+## kd Free AI desktop app (GUI)
+
+Native egui app with a glassmorphism ("liquid glass") UI — gradient backdrop,
+translucent rounded cards. Build/install with `./install.sh --gui`, then launch
+the **kd Free AI** app from your application menu, or run `kd_ai gui`.
+
+- **Sidebar**: every provider with live status (OK/FAIL/no key), model count,
+  and OpenRouter usage with a colored limit bar
+- **Models tab**: search/filter a provider's models, see details (context,
+  max output, price, owner), one-click **Install to OpenCode**
+- **API Keys tab**: view (masked), add/replace, or remove keys per provider
+  (stored in `~/.kd_ai/keys.env`, mode 600)
+- **Guide tab**: free signup link + steps + env var per provider, with copy button
 
 ## Provider defaults
 

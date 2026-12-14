@@ -1,0 +1,15 @@
+[package]
+name = "kd_free_ai"
+version = "0.3.0"
+edition = "2021"
+
+[[bin]]
+name = "kd_free_ai"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.32"
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
