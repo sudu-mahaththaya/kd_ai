@@ -1503,6 +1503,55 @@ fn cmd_doctor() -> bool {
     ok_all
 }
 
+fn cmd_version() {
+    println!("kd_ai {}", env!("CARGO_PKG_VERSION"));
+    let gui = install_dir().join("kd_free_ai");
+    if gui.exists() {
+        if let Ok(out) = Command::new(&gui).arg("--version").output() {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+}
+
+/// Update via the repo's install.sh --update (single source of truth).
+fn cmd_update() {
+    // locate repo: metadata from installer, else default clone location
+    let mut repo_dir: Option<PathBuf> = None;
+    let meta = config_dir().join("install.json");
+    if let Ok(content) = std::fs::read_to_string(&meta) {
+        let d = jq_stdin(".repo_dir // empty", &content);
+        let d = d.trim().to_string();
+        if !d.is_empty() {
+            repo_dir = Some(PathBuf::from(d));
+        }
+    }
+    if repo_dir.is_none() {
+        let cand = PathBuf::from(home()).join("Project").join("kd_ai");
+        if cand.join("install.sh").exists() {
+            repo_dir = Some(cand);
+        }
+    }
+    let Some(repo) = repo_dir else {
+        eprintln!("kd_ai repo not found. Clone it and run ./install.sh --update:");
+        eprintln!("  git clone https://github.com/sudu-mahaththaya/kd_ai.git ~/Project/kd_ai");
+        eprintln!("  cd ~/Project/kd_ai && ./install.sh");
+        std::process::exit(1);
+    };
+    let script = repo.join("install.sh");
+    if !script.exists() {
+        eprintln!("install.sh not found in {}", repo.display());
+        std::process::exit(1);
+    }
+    println!("updating from {} ...", repo.display());
+    let status = Command::new("bash")
+        .arg(&script)
+        .arg("--update")
+        .current_dir(&repo)
+        .status()
+        .expect("failed to run install.sh --update");
+    std::process::exit(status.code().unwrap_or(1));
+}
+
 fn help() {
     println!("kd_ai - manage free AI provider keys and OpenCode bindings");
     println!("commands:");
@@ -1519,6 +1568,8 @@ fn help() {
     println!("  kd_ai install    install binary to ~/.local/bin, then setup + check");
     println!("  kd_ai doctor     diagnose deps, keys, config and provider health");
     println!("  kd_ai gui        open the kd Free AI desktop app (./install.sh --gui)");
+    println!("  kd_ai update     git pull + rebuild + reinstall (via install.sh --update)");
+    println!("  kd_ai version    print kd_ai and kd Free AI versions");
 }
 
 fn main() {
@@ -1556,6 +1607,8 @@ fn main() {
         "setup" => cmd_setup(),
         "install" => cmd_install(),
         "gui" => launch_gui(),
+        "update" => cmd_update(),
+        "version" | "--version" | "-V" => cmd_version(),
         "doctor" => {
             if !cmd_doctor() {
                 std::process::exit(1);

@@ -13,6 +13,7 @@ CLI tool to manage free AI provider API keys and bind them into OpenCode.
 ./install.sh            # build + install to ~/.local/bin/kd_ai, then setup + check
 ./install.sh --gui      # also build the kd Free AI desktop app (egui) + app-menu entry
 ./install.sh --uninstall
+./install.sh --update   # git pull (clean tree) + rebuild + reinstall CLI and GUI
 ```
 
 Requires `cargo`, `jq`, `curl`. Overrides: `KD_AI_INSTALL_DIR=/path ./install.sh`.
@@ -45,6 +46,9 @@ if missing, and never overwrites existing keys.
 - `kd_ai install` — copy the running binary to `~/.local/bin/kd_ai`
   (or `$KD_AI_INSTALL_DIR`), tighten key-file permissions, then setup + check.
 - `kd_ai gui` — launch the kd Free AI desktop app (needs `./install.sh --gui`).
+- `kd_ai update` — update in place: `git pull --ff-only` + rebuild + reinstall
+  CLI and GUI (via `install.sh --update`; install metadata in `~/.kd_ai/install.json`).
+- `kd_ai version` — print kd_ai and kd Free AI versions.
 - `kd_ai doctor` — diagnose: `jq`/`curl`/`opencode` presence, keys file
   (presence + 600 permissions + which keys found), OpenCode config JSON
   validity, configured providers and their health. Exits non-zero on FAIL.
@@ -72,17 +76,20 @@ Keys:
 
 ## kd Free AI desktop app (GUI)
 
-Native egui app with a glassmorphism ("liquid glass") UI — gradient backdrop,
-translucent rounded cards. Build/install with `./install.sh --gui`, then launch
-the **kd Free AI** app from your application menu, or run `kd_ai gui`.
+Native egui app implementing the **Frosted Glacier** design system
+(midnight-slate glass, glacier-blue `#8ED5FF` accents, pill buttons, bundled
+Plus Jakarta Sans / Inter / JetBrains Mono fonts). Build/install with
+`./install.sh --gui`, then launch **kd Free AI** from the app menu or `kd_ai gui`.
 
-- **Sidebar**: every provider with live status (OK/FAIL/no key), model count,
-  and OpenRouter usage with a colored limit bar
-- **Models tab**: search/filter a provider's models, see details (context,
-  max output, price, owner), one-click **Install to OpenCode**
-- **API Keys tab**: view (masked), add/replace, or remove keys per provider
-  (stored in `~/.kd_ai/keys.env`, mode 600)
-- **Guide tab**: free signup link + steps + env var per provider, with copy button
+- **Home**: active OpenCode model hero card, telemetry cards (providers
+  healthy, OpenRouter limit gauge, monthly spend), connected providers list,
+  OpenCode profile card with copy-config; first-time setup banner when no keys
+- **Sidebar**: every provider with live status, model count, OpenRouter usage
+- **Providers & Models**: limits mini-cards (usage/models/max context),
+  search/filter, model details, **Set Active in OpenCode**, Copy Model ID
+- **Add API Key**: provider picker, masked key field with show/hide,
+  Test Connection, Save/Remove (stored in `~/.kd_ai/keys.env`, mode 600)
+- **Guide**: free signup link + steps + env var per provider, with copy button
 
 ## Provider defaults
 

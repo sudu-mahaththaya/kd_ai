@@ -55,6 +55,7 @@ struct ModelInfo {
 
 #[derive(Clone, PartialEq)]
 enum Tab {
+    Home,
     Models,
     Keys,
     Guide,
@@ -297,8 +298,19 @@ fn fetch_openrouter_usage(key: &str) -> Option<(String, Option<f64>)> {
     }
 }
 
+fn spawn_provider_fetch(def: &'static Def, key: String, keys: Vec<(String, String)>, tx: Sender<Msg>) {
+    let url = sub_env(&format!("{}/models", def.base.trim_end_matches('/')), &keys);
+    let id = def.id.to_string();
+    std::thread::spawn(move || {
+        let (ok, models) = match curl_get(&url, &key) {
+            Some(text) => parse_models(&text),
+            None => (false, Vec::new()),
+        };
+        let _ = tx.send(Msg::ProviderData(id, ok, models));
+    });
+}
+
 fn refresh_all(keys: Vec<(String, String)>, tx: Sender<Msg>) {
-    let mut usage_tx = tx.clone();
     for def in DEFS {
         if def.base.is_empty() {
             continue;
@@ -311,36 +323,33 @@ fn refresh_all(keys: Vec<(String, String)>, tx: Sender<Msg>) {
                 None => continue,
             }
         };
-        let url = sub_env(&format!("{}/models", def.base.trim_end_matches('/')), &keys);
-        let tx2 = tx.clone();
-        let id = def.id.to_string();
-        let key_spawn = key.clone();
-        std::thread::spawn(move || {
-            let (ok, models) = match curl_get(&url, &key_spawn) {
-                Some(text) => parse_models(&text),
-                None => (false, Vec::new()),
-            };
-            let _ = tx2.send(Msg::ProviderData(id, ok, models));
-        });
         if def.id == "openrouter" {
             let k2 = key.clone();
+            let txu = tx.clone();
             std::thread::spawn(move || {
-                let _ = usage_tx.send(Msg::Usage(fetch_openrouter_usage(&k2)));
+                let _ = txu.send(Msg::Usage(fetch_openrouter_usage(&k2)));
             });
-            usage_tx = tx.clone();
         }
+        spawn_provider_fetch(def, key, keys.clone(), tx.clone());
     }
 }
 
 // ---------------------------------------------------------------- glass UI
 
-const C_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
-const C_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
-const C_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
-const C_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const C_RED: Color32 = Color32::from_rgb(248, 113, 113);
-const C_TEXT: Color32 = Color32::from_rgb(226, 232, 240);
-const C_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+const C_PRIMARY: Color32 = Color32::from_rgb(0x8E, 0xD5, 0xFF);
+const C_ON_PRIMARY: Color32 = Color32::from_rgb(0x00, 0x35, 0x4A);
+const C_CYAN: Color32 = C_PRIMARY;
+const C_GREEN: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
+const C_AMBER: Color32 = Color32::from_rgb(0xFF, 0xC1, 0x76);
+const C_WARN: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+const C_RED: Color32 = Color32::from_rgb(0xFF, 0xB4, 0xAB);
+const C_TEXT: Color32 = Color32::from_rgb(0xDE, 0xE3, 0xE8);
+const C_MUTED: Color32 = Color32::from_rgb(0xBD, 0xC8, 0xD1);
+const C_OUTLINE_VAR: Color32 = Color32::from_rgb(0x3E, 0x48, 0x4F);
+const C_SUCCESS_CONTAINER: Color32 = Color32::from_rgb(0x06, 0x4E, 0x3B);
+const C_ON_SUCCESS_CONTAINER: Color32 = Color32::from_rgb(0xA7, 0xF3, 0xD0);
+const C_ERROR_CONTAINER: Color32 = Color32::from_rgb(0x93, 0x00, 0x0A);
+const C_ON_ERROR_CONTAINER: Color32 = Color32::from_rgb(0xFF, 0xDA, 0xD6);
 
 fn rgba(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(c.r(), c.g(), c.b(), a)
@@ -348,18 +357,58 @@ fn rgba(c: Color32, a: u8) -> Color32 {
 
 fn glass_frame() -> Frame {
     Frame::new()
-        .fill(Color32::from_rgba_premultiplied(255, 255, 255, 14))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 55)))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(12))
+        .fill(Color32::from_rgba_premultiplied(23, 28, 32, 178))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 150)))
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::same(16))
+}
+
+fn glass_frame_selected() -> Frame {
+    Frame::new()
+        .fill(Color32::from_rgba_premultiplied(56, 189, 248, 42))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(142, 213, 255, 170)))
+        .corner_radius(CornerRadius::same(20))
+        .inner_margin(Margin::same(16))
+}
+
+fn head(t: impl Into<String>, size: f32, c: Color32) -> RichText {
+    RichText::new(t.into())
+        .font(egui::FontId::new(size, egui::FontFamily::Name("headline".into())))
+        .strong()
+        .color(c)
+}
+
+fn mono(t: impl Into<String>, size: f32, c: Color32) -> RichText {
+    RichText::new(t.into())
+        .font(egui::FontId::new(size, egui::FontFamily::Monospace))
+        .color(c)
+}
+
+fn pill_primary(ui: &mut Ui, text: impl Into<String>) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(text).strong().color(C_ON_PRIMARY))
+            .fill(C_PRIMARY)
+            .corner_radius(CornerRadius::same(20)),
+    )
+    .clicked()
+}
+
+fn pill_secondary(ui: &mut Ui, text: impl Into<String>) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(C_TEXT))
+            .fill(Color32::from_rgba_premultiplied(37, 43, 46, 220))
+            .stroke(Stroke::new(1.0_f32, C_OUTLINE_VAR))
+            .corner_radius(CornerRadius::same(20)),
+    )
+    .clicked()
 }
 
 fn draw_background(ctx: &Context) {
     let rect = ctx.input(|i| i.screen_rect);
     let painter = ctx.layer_painter(egui::LayerId::background());
-    let top = Color32::from_rgb(30, 27, 75);
-    let mid = Color32::from_rgb(17, 24, 54);
-    let bottom = Color32::from_rgb(8, 10, 22);
+    let top = Color32::from_rgb(0x0F, 0x14, 0x18);
+    let mid = Color32::from_rgb(0x17, 0x1C, 0x20);
+    let bottom = Color32::from_rgb(0x0A, 0x0F, 0x12);
     let bands = 48;
     let bh = rect.height() / bands as f32 + 1.0;
     for i in 0..bands {
@@ -379,8 +428,8 @@ fn draw_background(ctx: &Context) {
         );
     }
     // soft liquid blobs
-    painter.circle_filled(egui::Pos2::new(rect.right() - 90.0, rect.top() + 70.0), 150.0, rgba(C_CYAN, 26));
-    painter.circle_filled(egui::Pos2::new(rect.left() + 120.0, rect.bottom() - 80.0), 190.0, rgba(C_VIOLET, 24));
+    painter.circle_filled(egui::Pos2::new(rect.right() - 90.0, rect.top() + 70.0), 150.0, rgba(C_PRIMARY, 22));
+    painter.circle_filled(egui::Pos2::new(rect.left() + 120.0, rect.bottom() - 80.0), 190.0, rgba(Color32::from_rgb(0x21, 0x4B, 0x61), 110));
     painter.circle_filled(egui::Pos2::new(rect.right() - 260.0, rect.bottom() - 180.0), 90.0, rgba(C_GREEN, 16));
 }
 
@@ -439,6 +488,10 @@ struct KdApp {
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
     started: bool,
+    show_key: bool,
+    copied_at: Option<std::time::Instant>,
+    setup_dismissed: bool,
+    test_pending: Option<String>,
 }
 
 impl Default for KdApp {
@@ -448,7 +501,7 @@ impl Default for KdApp {
         let app = KdApp {
             states: HashMap::new(),
             selected: 0,
-            tab: Tab::Models,
+            tab: Tab::Home,
             search: String::new(),
             selected_model: None,
             keys: keys.clone(),
@@ -459,6 +512,10 @@ impl Default for KdApp {
             rx,
             tx,
             started: false,
+            show_key: false,
+            copied_at: None,
+            setup_dismissed: false,
+            test_pending: None,
         };
         refresh_all(keys, app.tx.clone());
         app
@@ -517,6 +574,17 @@ impl KdApp {
         self.refresh();
     }
 
+    fn test_connection(&mut self, candidate: String) {
+        let def = self.def();
+        if candidate.is_empty() {
+            self.message = Some(("Paste a key first, or save a key below.".to_string(), false));
+            return;
+        }
+        self.test_pending = Some(def.id.to_string());
+        self.message = Some(("Testing connection…".to_string(), true));
+        spawn_provider_fetch(def, candidate, self.keys.clone(), self.tx.clone());
+    }
+
     fn refresh(&mut self) {
         self.states.clear();
         self.or_usage = None;
@@ -530,6 +598,18 @@ impl eframe::App for KdApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::ProviderData(id, ok, models) => {
+                    let n = models.len();
+                    if self.test_pending.as_deref() == Some(id.as_str()) {
+                        self.test_pending = None;
+                        self.message = Some((
+                            if ok {
+                                format!("Connection OK ✓ ({} models)", n)
+                            } else {
+                                "Connection failed — check the key".to_string()
+                            },
+                            ok,
+                        ));
+                    }
                     self.states.insert(id, ProviderState { status: Some(ok), models });
                 }
                 Msg::Usage(u) => self.or_usage = u,
@@ -540,33 +620,81 @@ impl eframe::App for KdApp {
         }
         draw_background(ctx);
 
-        // ---- top bar ----
+        // ---- top bar (Frosted Glacier) ----
         egui::TopBottomPanel::top("top")
-            .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::same(14)))
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(23, 28, 32, 190))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 140)))
+                    .inner_margin(Margin::symmetric(24, 10)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("kd Free AI").size(26.0).strong().color(C_CYAN));
-                        ui.label(RichText::new("free AI providers · keys · models · limits · OpenCode").size(12.0).color(C_MUTED));
+                        ui.label(head("kd Free AI", 19.0, C_TEXT));
+                        ui.label(
+                            RichText::new("free AI providers · keys · models · limits · OpenCode")
+                                .size(12.0)
+                                .color(C_MUTED),
+                        );
                     });
+                    ui.add_space(28.0);
+                    // pill navigation
+                    Frame::new()
+                        .fill(Color32::from_rgba_premultiplied(27, 32, 36, 170))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 140)))
+                        .corner_radius(CornerRadius::same(255))
+                        .inner_margin(Margin::symmetric(4, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let nav = [
+                                    ("Home", Tab::Home),
+                                    ("Providers & Models", Tab::Models),
+                                    ("Add API Key", Tab::Keys),
+                                    ("Guide", Tab::Guide),
+                                ];
+                                for (label, tab) in nav {
+                                    let active = self.tab == tab;
+                                    let txt = RichText::new(label).size(13.0)
+                                        .color(if active { C_ON_PRIMARY } else { C_MUTED });
+                                    let btn = egui::Button::new(txt)
+                                        .fill(if active { C_PRIMARY } else { Color32::TRANSPARENT })
+                                        .corner_radius(CornerRadius::same(20));
+                                    if ui.add(btn).clicked() {
+                                        self.tab = tab;
+                                    }
+                                }
+                            });
+                        });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new("⟳ Refresh").color(C_TEXT)).clicked() {
+                        if pill_secondary(ui, "⟳ Refresh") {
                             self.refresh();
                         }
-                        ui.label(RichText::new(format!("current: {}", self.current_model)).size(13.0).color(C_AMBER));
+                        Frame::new()
+                            .fill(Color32::from_rgba_premultiplied(27, 32, 36, 180))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 140)))
+                            .corner_radius(CornerRadius::same(255))
+                            .inner_margin(Margin::symmetric(12, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("path:").size(12.0).color(C_MUTED));
+                                    ui.label(mono(self.current_model.clone(), 12.0, C_PRIMARY));
+                                });
+                            });
                     });
                 });
             });
+
 
         // ---- sidebar ----
         egui::SidePanel::left("providers")
             .default_width(272.0)
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_premultiplied(10, 12, 24, 165))
-                    .corner_radius(CornerRadius::same(18))
+                    .fill(Color32::from_rgba_premultiplied(23, 28, 32, 195))
+                    .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::same(10))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 40))),
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 160))),
             )
             .show(ctx, |ui| {
                 ui.label(RichText::new("PROVIDERS").size(11.0).strong().color(C_MUTED));
@@ -587,10 +715,10 @@ impl eframe::App for KdApp {
                             }
                         };
                         let mc = st.map(|s| s.models.len()).unwrap_or(0);
-                        glass_frame().show(ui, |ui| {
+                        let frame = if selected { glass_frame_selected() } else { glass_frame() };
+                        frame.show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            let title = RichText::new(def.name).size(15.0).strong()
-                                .color(if selected { C_CYAN } else { C_TEXT });
+                            let title = head(def.name, 15.0, if selected { C_PRIMARY } else { C_TEXT });
                             if ui.selectable_label(selected, title).clicked() {
                                 self.selected = i;
                                 self.selected_model = None;
@@ -598,7 +726,7 @@ impl eframe::App for KdApp {
                             }
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("●").color(dot));
-                                ui.label(RichText::new(&status_text).size(12.0).color(dot));
+                                ui.label(mono(status_text.clone(), 12.0, dot));
                                 if mc > 0 {
                                     ui.label(RichText::new(format!("· {} models", mc)).size(12.0).color(C_MUTED));
                                 }
@@ -621,33 +749,19 @@ impl eframe::App for KdApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_premultiplied(12, 14, 26, 175))
-                    .corner_radius(CornerRadius::same(18))
+                    .fill(Color32::from_rgba_premultiplied(23, 28, 32, 185))
+                    .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::same(14))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 40))),
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 160))),
             )
             .show(ctx, |ui| {
-                // tabs
-                ui.horizontal(|ui| {
-                    for (label, tab) in [("Models", Tab::Models), ("API Keys", Tab::Keys), ("Guide", Tab::Guide)] {
-                        let active = self.tab == tab;
-                        let txt = RichText::new(label).size(15.0).strong()
-                            .color(if active { Color32::BLACK } else { C_TEXT });
-                        let btn = egui::Button::new(txt)
-                            .fill(if active { C_CYAN } else { Color32::from_rgba_premultiplied(255, 255, 255, 22) })
-                            .corner_radius(CornerRadius::same(10));
-                        if ui.add(btn).clicked() {
-                            self.tab = tab;
-                        }
-                    }
-                });
-                ui.add_space(10.0);
                 if let Some((msg, ok)) = &self.message {
                     ui.label(RichText::new(msg).size(13.0).color(if *ok { C_GREEN } else { C_RED }));
                     ui.add_space(6.0);
                 }
 
                 match self.tab.clone() {
+                    Tab::Home => self.ui_home(ui),
                     Tab::Models => self.ui_models(ui),
                     Tab::Keys => self.ui_keys(ui),
                     Tab::Guide => self.ui_guide(ui),
@@ -659,6 +773,260 @@ impl eframe::App for KdApp {
 }
 
 impl KdApp {
+    fn ui_home(&mut self, ui: &mut Ui) {
+        // snapshot everything needed (avoid borrowing self inside closures)
+        let healthy_defs: Vec<&'static Def> = DEFS
+            .iter()
+            .filter(|d| matches!(self.state(d.id).and_then(|s| s.status), Some(true)))
+            .collect();
+        let total_models: usize = DEFS
+            .iter()
+            .map(|d| self.state(d.id).map(|s| s.models.len()).unwrap_or(0))
+            .sum();
+        let cur = self.current_model.clone();
+        let (cur_provider, cur_model_id) = match cur.split_once('/') {
+            Some((p, m)) => (p.to_string(), m.to_string()),
+            None => (String::new(), cur.clone()),
+        };
+        let cur_def = DEFS.iter().find(|d| d.id == cur_provider);
+        let cur_ctx = cur_def
+            .and_then(|d| self.state(d.id))
+            .and_then(|s| s.models.iter().find(|m| m.id == cur_model_id))
+            .and_then(|m| m.context);
+        let cur_online = cur_def
+            .and_then(|d| self.state(d.id))
+            .and_then(|s| s.status)
+            .unwrap_or(false);
+        let usage_line = self.or_usage.as_ref().map(|(l, _)| l.clone());
+        let usage_frac = self.or_usage.as_ref().and_then(|(_, f)| *f);
+        let usage_amt = usage_line
+            .as_ref()
+            .map(|l| {
+                let s = l.split(" used").next().unwrap_or(l);
+                s.split(" / ").next().unwrap_or(s).trim().to_string()
+            })
+            .unwrap_or_default();
+        let loaded_ids: Vec<&'static Def> = DEFS
+            .iter()
+            .filter(|d| self.state(d.id).map(|s| s.status.is_some()).unwrap_or(false))
+            .collect();
+        let cur_provider_name = cur_def.map(|d| d.name).unwrap_or("—").to_string();
+
+        ScrollArea::vertical().show(ui, |ui| {
+            // first-time setup banner
+            if self.keys.is_empty() && !self.setup_dismissed {
+                glass_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(head("Welcome to kd Free AI", 20.0, C_TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                self.setup_dismissed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    for line in [
+                        "✓  Free provider registry loaded — 13 providers, no credit card needed",
+                        "✓  Keys are stored locally in ~/.kd_ai/keys.env (mode 600)",
+                        "✓  Install any model to OpenCode in one click",
+                    ] {
+                        ui.label(RichText::new(line).color(C_GREEN));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if pill_primary(ui, "Add a free API key") {
+                            self.tab = Tab::Keys;
+                        }
+                        if pill_secondary(ui, "Read the guide") {
+                            self.tab = Tab::Guide;
+                        }
+                    });
+                });
+                ui.add_space(16.0);
+            }
+
+            // hero: active opencode model
+            glass_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("ACTIVE OPENCODE MODEL").size(11.0).strong().color(C_PRIMARY));
+                            let (badge, bg, fg) = if cur_online {
+                                ("Online · Free Tier", C_SUCCESS_CONTAINER, C_ON_SUCCESS_CONTAINER)
+                            } else {
+                                ("Not connected", C_ERROR_CONTAINER, C_ON_ERROR_CONTAINER)
+                            };
+                            ui.label(mono(badge, 11.0, fg).background_color(bg));
+                        });
+                        let pretty_raw = cur_model_id.rsplit('/').next().unwrap_or(&cur_model_id);
+                        let pretty = pretty_raw
+                            .split(['-', '_'])
+                            .map(|w| {
+                                let mut c = w.chars();
+                                match c.next() {
+                                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                                    None => String::new(),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        ui.label(head(pretty, 24.0, C_TEXT));
+                        let sub = format!(
+                            "{} · {}{}",
+                            cur_provider_name,
+                            cur_model_id,
+                            cur_ctx.map(|c| format!(" · {} tok", fmt_num(c))).unwrap_or_default()
+                        );
+                        ui.label(mono(sub, 12.0, C_MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill_primary(ui, format!("Browse {} Models", total_models)) {
+                            self.tab = Tab::Models;
+                        }
+                        if pill_secondary(ui, "Add API Key") {
+                            self.tab = Tab::Keys;
+                        }
+                    });
+                });
+            });
+            ui.add_space(16.0);
+
+            // telemetry cards
+            ui.columns(3, |cols| {
+                let w0 = cols[0].available_width();
+                let w1 = cols[1].available_width();
+                let w2 = cols[2].available_width();
+                glass_frame().show(&mut cols[0], |ui| {
+                    ui.set_width(w0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("PROVIDERS").size(11.0).strong().color(C_MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(mono(if healthy_defs.is_empty() { "—" } else { "Healthy" }, 11.0, C_GREEN));
+                        });
+                    });
+                    ui.label(head(format!("{} / {}", healthy_defs.len(), DEFS.len()), 24.0, C_TEXT));
+                    let names = healthy_defs.iter().map(|d| d.name).collect::<Vec<_>>().join(", ");
+                    ui.label(RichText::new(if names.is_empty() { "Add keys to connect providers".to_string() } else { names }).size(12.0).color(C_MUTED));
+                });
+                glass_frame().show(&mut cols[1], |ui| {
+                    ui.set_width(w1);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("OPENROUTER LIMIT").size(11.0).strong().color(C_MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let right = match usage_frac {
+                                Some(fr) => format!("{:.0}% left", (1.0 - fr) * 100.0),
+                                None => "Free Tier".to_string(),
+                            };
+                            ui.label(mono(right, 11.0, C_PRIMARY));
+                        });
+                    });
+                    ui.label(head(if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() }, 24.0, C_TEXT));
+                    if let Some(fr) = usage_frac {
+                        usage_bar(ui, fr, ui.available_width() * 0.92);
+                    }
+                    ui.label(RichText::new(usage_line.clone().unwrap_or_else(|| "Add an OpenRouter key to track spend".to_string())).size(12.0).color(C_MUTED));
+                });
+                glass_frame().show(&mut cols[2], |ui| {
+                    ui.set_width(w2);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("MONTHLY SPEND").size(11.0).strong().color(C_MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(mono("Free Tier", 11.0, C_WARN));
+                        });
+                    });
+                    ui.label(head(if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() }, 24.0, C_TEXT));
+                    ui.label(RichText::new("OpenRouter micro-usage · no paid keys active").size(12.0).color(C_MUTED));
+                });
+            });
+            ui.add_space(16.0);
+
+            // connected providers + opencode profile
+            ui.columns(2, |cols| {
+                glass_frame().show(&mut cols[0], |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(head("Connected Providers", 15.0, C_TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button(RichText::new(format!("View all {}", DEFS.len())).color(C_PRIMARY)).clicked() {
+                                self.tab = Tab::Models;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    if loaded_ids.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Loading providers…").color(C_MUTED));
+                        });
+                    } else {
+                        for d in &loaded_ids {
+                            let (ok, count) = {
+                                let st = self.state(d.id).unwrap();
+                                (st.status.unwrap_or(false), st.models.len())
+                            };
+                            let extra = if d.id == "openrouter" && !usage_amt.is_empty() {
+                                format!(" · {} used", usage_amt)
+                            } else {
+                                String::new()
+                            };
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    if ui.selectable_label(false, head(d.name, 15.0, C_TEXT)).clicked() {
+                                        if let Some(i) = DEFS.iter().position(|x| x.id == d.id) {
+                                            self.selected = i;
+                                        }
+                                        self.selected_model = None;
+                                        self.key_input.clear();
+                                        self.tab = Tab::Models;
+                                    }
+                                    ui.label(mono(format!("{} models{}", count, extra), 11.0, C_MUTED));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(mono(if ok { "OK" } else { "FAIL" }, 12.0, if ok { C_GREEN } else { C_RED }));
+                                });
+                            });
+                            ui.separator();
+                        }
+                    }
+                });
+                // profile card
+                let json_text = format!(
+                    "{{\n  \"provider\": \"{}\",\n  \"model\": \"{}\",\n  \"enforce_free_tier\": true\n}}",
+                    cur_provider, cur_model_id
+                );
+                glass_frame().show(&mut cols[1], |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(head("OpenCode Profile", 15.0, C_TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(mono(cur.clone(), 11.0, C_PRIMARY));
+                        });
+                    });
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(Color32::from_rgb(0x0A, 0x0F, 0x12))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 120)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.label(mono(json_text.clone(), 12.0, C_TEXT));
+                        });
+                    ui.add_space(10.0);
+                    let copied_recent = self
+                        .copied_at
+                        .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                        .unwrap_or(false);
+                    let label = if copied_recent { "Copied ✓" } else { "Copy OpenCode Config" };
+                    if pill_secondary(ui, label) {
+                        ui.ctx().copy_text(json_text.clone());
+                        self.copied_at = Some(std::time::Instant::now());
+                    }
+                    ui.label(RichText::new("Live values from your OpenCode config.").size(11.0).color(C_MUTED));
+                });
+            });
+        });
+    }
+
     fn ui_models(&mut self, ui: &mut Ui) {
         let def = self.def();
         let has_key = def.env.is_empty() || key_for(&self.keys, def.env).is_some();
@@ -667,18 +1035,21 @@ impl KdApp {
             None => (None, Vec::new()),
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(def.name).size(20.0).strong().color(C_CYAN));
-            match status_opt {
-                Some(true) => { ui.label(RichText::new("● available").color(C_GREEN)); }
-                Some(false) => { ui.label(RichText::new("● unreachable / bad key").color(C_RED)); }
+            ui.label(head(def.name, 20.0, C_TEXT));
+            let (badge, bg, fg) = match status_opt {
+                Some(true) => ("Online", C_SUCCESS_CONTAINER, C_ON_SUCCESS_CONTAINER),
+                Some(false) => ("Unreachable", C_ERROR_CONTAINER, C_ON_ERROR_CONTAINER),
                 None => {
                     if has_key {
-                        ui.label(RichText::new("● loading…").color(C_AMBER));
-                        ui.spinner();
+                        ("Loading…", Color32::from_rgb(0x45, 0x1A, 0x03), Color32::from_rgb(0xFD, 0xE6, 0x8A))
                     } else {
-                        ui.label(RichText::new("● add an API key first (API Keys tab)").color(C_MUTED));
+                        ("No key — add in API Keys", Color32::from_rgb(0x25, 0x2B, 0x2E), C_MUTED)
                     }
                 }
+            };
+            ui.label(mono(badge, 11.0, fg).background_color(bg));
+            if status_opt.is_none() && has_key {
+                ui.spinner();
             }
         });
         ui.add_space(4.0);
@@ -695,6 +1066,36 @@ impl KdApp {
             .collect();
         ui.label(RichText::new(format!("{} models ({} shown)", models.len(), filtered.len())).size(12.0).color(C_MUTED));
         ui.add_space(6.0);
+        // limits / stats mini-cards (real data only)
+        let max_ctx = models.iter().filter_map(|m| m.context).max();
+        let usage_short = if def.id == "openrouter" {
+            self.or_usage
+                .as_ref()
+                .map(|(l, _)| {
+                    let s = l.split(" used").next().unwrap_or(l);
+                    s.split(" / ").next().unwrap_or(s).trim().to_string()
+                })
+                .unwrap_or_else(|| "—".to_string())
+        } else {
+            "free tier".to_string()
+        };
+        let limit_cards: Vec<(String, String)> = vec![
+            ("USAGE".to_string(), usage_short),
+            ("MODELS".to_string(), models.len().to_string()),
+            (
+                "MAX CONTEXT".to_string(),
+                max_ctx.map(|c| format!("{} tok", fmt_num(c))).unwrap_or_else(|| "?".to_string()),
+            ),
+        ];
+        ui.columns(3, |cols| {
+            for (i, (label, value)) in limit_cards.iter().enumerate() {
+                glass_frame().show(&mut cols[i], |ui| {
+                    ui.label(RichText::new(label.as_str()).size(11.0).strong().color(C_MUTED));
+                    ui.label(head(value.clone(), 16.0, C_TEXT));
+                });
+            }
+        });
+        ui.add_space(8.0);
 
         // sync selection default
         if self.selected_model.is_none() {
@@ -750,13 +1151,14 @@ impl KdApp {
                             ui.label(RichText::new("✓ active in OpenCode").color(C_GREEN).strong());
                         }
                         ui.add_space(10.0);
-                        let btn = egui::Button::new(RichText::new("Install to OpenCode").strong().color(Color32::BLACK))
-                            .fill(C_GREEN)
-                            .corner_radius(CornerRadius::same(10));
-                        if ui.add(btn).clicked() {
-                            // handled after columns (borrow)
-                            clicked = Some(format!("\u{1}install:{}", m.id));
-                        }
+                        ui.horizontal(|ui| {
+                            if pill_secondary(ui, "Copy Model ID") {
+                                clicked = Some(format!("\u{1}copy:{}", m.id));
+                            }
+                            if pill_primary(ui, "Set Active in OpenCode") {
+                                clicked = Some(format!("\u{1}install:{}", m.id));
+                            }
+                        });
                     }
                     None => {
                         ui.label(RichText::new("Pick a model from the list.").color(C_MUTED));
@@ -765,7 +1167,10 @@ impl KdApp {
             });
         });
         if let Some(c) = clicked {
-            if let Some(mid) = c.strip_prefix("\u{1}install:") {
+            if let Some(mid) = c.strip_prefix("\u{1}copy:") {
+                ui.ctx().copy_text(mid.to_string());
+                self.message = Some((format!("Copied model ID: {}", mid), true));
+            } else if let Some(mid) = c.strip_prefix("\u{1}install:") {
                 self.selected_model = Some(mid.to_string());
                 self.do_install();
             } else {
@@ -776,56 +1181,88 @@ impl KdApp {
 
     fn ui_keys(&mut self, ui: &mut Ui) {
         let def = self.def();
-        ui.label(RichText::new(def.name).size(20.0).strong().color(C_CYAN));
+        ui.label(head(format!("{} — API key", def.name), 20.0, C_TEXT));
         ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Provider:").color(C_MUTED));
+            egui::ComboBox::from_id_salt("provider_combo")
+                .selected_text(def.name)
+                .show_ui(ui, |ui| {
+                    for (i, d) in DEFS.iter().enumerate() {
+                        if ui.selectable_label(i == self.selected, d.name).clicked() {
+                            self.selected = i;
+                            self.key_input.clear();
+                        }
+                    }
+                });
+            ui.label(RichText::new("(or pick in the left rail)").size(12.0).color(C_MUTED));
+        });
+        ui.add_space(10.0);
         glass_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if def.env.is_empty() {
-                ui.label(RichText::new("This provider is free with no sign-up — no API key needed. 🎉").color(C_GREEN));
+                ui.label(RichText::new("This provider is free with no sign-up — no API key needed.").color(C_GREEN));
                 return;
             }
-            ui.label(RichText::new(format!("env var: {}", def.env)).color(C_MUTED));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("env var:").color(C_MUTED));
+                ui.label(mono(def.env, 12.0, C_PRIMARY));
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(def.env.to_string());
+                }
+            });
             let cur = key_for(&self.keys, def.env);
+            ui.add_space(4.0);
             if let Some(v) = &cur {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("current key:").color(C_MUTED));
-                    ui.label(RichText::new(mask_key(v)).color(C_AMBER));
+                    ui.label(mono(mask_key(v), 12.0, C_AMBER));
                 });
             } else {
                 ui.label(RichText::new("current key: not set").color(C_MUTED));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("new key:").color(C_TEXT));
-                ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("paste API key…").desired_width(420.0));
+                ui.label(RichText::new("API Key:").color(C_TEXT));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.key_input)
+                        .password(!self.show_key)
+                        .hint_text("paste API key…")
+                        .desired_width(420.0),
+                );
+                let eye = if self.show_key { "Hide" } else { "Show" };
+                if ui.button(eye).clicked() {
+                    self.show_key = !self.show_key;
+                }
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let save = egui::Button::new(RichText::new("Save key").strong().color(Color32::BLACK))
-                    .fill(C_CYAN).corner_radius(CornerRadius::same(10));
-                if ui.add(save).clicked() {
+                if pill_secondary(ui, "Test Connection") {
+                    let candidate = if !self.key_input.trim().is_empty() {
+                        self.key_input.trim().to_string()
+                    } else {
+                        cur.clone().unwrap_or_default()
+                    };
+                    self.test_connection(candidate);
+                }
+                if pill_primary(ui, "Save API Key") {
                     self.save_key();
                 }
-                if cur.is_some() {
-                    let del = egui::Button::new(RichText::new("Remove key").color(C_RED))
-                    .fill(Color32::from_rgba_premultiplied(255, 255, 255, 18))
-                        .corner_radius(CornerRadius::same(10));
-                    if ui.add(del).clicked() {
+                if cur.is_some()
+                    && pill_secondary(ui, "Remove key") {
                         self.remove_key();
                     }
-                }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("Keys are stored only in ~/.kd_ai/keys.env (mode 600). Use Guide tab if you need a free key.").size(12.0).color(C_MUTED));
+            ui.label(RichText::new("Keys are stored only in ~/.kd_ai/keys.env (mode 600). Use the Guide tab if you need a free key.").size(12.0).color(C_MUTED));
         });
         ui.add_space(12.0);
-        ui.label(RichText::new("Stored keys").size(14.0).strong().color(C_TEXT));
-        let names: Vec<String> = self.keys.iter().map(|(k, _)| k.clone()).collect();
-        if names.is_empty() {
+        ui.label(head("Stored keys", 14.0, C_TEXT));
+        if self.keys.is_empty() {
             ui.label(RichText::new("(none yet)").color(C_MUTED));
         } else {
-            for n in &names {
-                ui.label(RichText::new(format!("• {}", n)).color(C_MUTED));
+            for (k, _) in &self.keys {
+                ui.label(mono(format!("• {}", k), 12.0, C_MUTED));
             }
         }
     }
@@ -864,6 +1301,10 @@ impl KdApp {
 }
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|a| a == "--version" || a == "-V" || a == "version") {
+        println!("kd Free AI {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1220.0, 780.0])
@@ -873,6 +1314,34 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "kd Free AI",
         options,
-        Box::new(|_cc| Ok(Box::new(KdApp::default()))),
+        Box::new(|cc| {
+            // Bundled design fonts: Plus Jakarta Sans (headings), Inter (body),
+            // JetBrains Mono (model ids / telemetry). Falls back to defaults.
+            let mut fonts = egui::FontDefinitions::default();
+            let mut add = |name: &str, bytes: &'static [u8]| {
+                fonts.font_data.insert(name.to_string(), egui::FontData::from_static(bytes).into());
+            };
+            add("jakarta-b", include_bytes!("../assets/fonts/PlusJakartaSans-Bold.ttf"));
+            add("jakarta-sb", include_bytes!("../assets/fonts/PlusJakartaSans-SemiBold.ttf"));
+            add("jakarta-xb", include_bytes!("../assets/fonts/PlusJakartaSans-ExtraBold.ttf"));
+            add("inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"));
+            add("inter-sb", include_bytes!("../assets/fonts/Inter-SemiBold.ttf"));
+            add("jbmono", include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"));
+            add("jbmono-b", include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"));
+            fonts.families.insert(
+                egui::FontFamily::Name("headline".into()),
+                vec!["jakarta-b".into(), "jakarta-sb".into(), "inter".into()],
+            );
+            if let Some(p) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                p.insert(0, "inter-sb".into());
+                p.insert(0, "inter".into());
+            }
+            if let Some(m) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                m.insert(0, "jbmono-b".into());
+                m.insert(0, "jbmono".into());
+            }
+            cc.egui_ctx.set_fonts(fonts);
+            Ok(Box::new(KdApp::default()))
+        }),
     )
 }
