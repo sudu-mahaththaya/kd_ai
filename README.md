@@ -91,6 +91,11 @@ Plus Jakarta Sans / Inter / JetBrains Mono fonts). Build/install with
   Test Connection, Save/Remove (stored in `~/.kd_ai/keys.env`, mode 600)
 - **Guide**: free signup link + steps + env var per provider, with copy button
 
+UI tests (click-through workflow + responsive sizes, headless):
+`cd gui && cargo test` — simulates real clicks: navigation, provider/model
+selection, copy, install-to-OpenCode, typing + saving a key, guide links,
+at desktop and small window sizes.
+
 ## Provider defaults
 
 | id      | base URL                                    | opencode package                                | key env var     |

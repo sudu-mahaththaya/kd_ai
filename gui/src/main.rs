@@ -53,7 +53,7 @@ struct ModelInfo {
     owned_by: String,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Tab {
     Home,
     Models,
@@ -439,6 +439,21 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
+fn telemetry_card_inner(ui: &mut Ui, card: &(String, String, Color32, String, String, Option<f64>)) {
+    let (label, right, rc, big, sub, frac) = card;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label.as_str()).size(11.0).strong().color(C_MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(mono(right.clone(), 11.0, *rc));
+        });
+    });
+    ui.label(head(big.clone(), 24.0, C_TEXT));
+    if let Some(fr) = frac {
+        usage_bar(ui, *fr, ui.available_width() * 0.92);
+    }
+    ui.label(RichText::new(sub.as_str()).size(12.0).color(C_MUTED));
+}
+
 fn usage_bar(ui: &mut Ui, frac: f64, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
     let p = ui.painter();
@@ -492,6 +507,7 @@ struct KdApp {
     copied_at: Option<std::time::Instant>,
     setup_dismissed: bool,
     test_pending: Option<String>,
+    fonts_set: bool,
 }
 
 impl Default for KdApp {
@@ -516,6 +532,7 @@ impl Default for KdApp {
             copied_at: None,
             setup_dismissed: false,
             test_pending: None,
+            fonts_set: false,
         };
         refresh_all(keys, app.tx.clone());
         app
@@ -594,6 +611,10 @@ impl KdApp {
 
 impl eframe::App for KdApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if !self.fonts_set {
+            setup_fonts(ctx);
+            self.fonts_set = true;
+        }
         // drain background results
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -629,14 +650,17 @@ impl eframe::App for KdApp {
                     .inner_margin(Margin::symmetric(24, 10)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                let wide = ui.available_width() > 820.0;
+                ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
                         ui.label(head("kd Free AI", 19.0, C_TEXT));
-                        ui.label(
-                            RichText::new("free AI providers · keys · models · limits · OpenCode")
-                                .size(12.0)
-                                .color(C_MUTED),
-                        );
+                        if wide {
+                            ui.label(
+                                RichText::new("free AI providers · keys · models · limits · OpenCode")
+                                    .size(12.0)
+                                    .color(C_MUTED),
+                            );
+                        }
                     });
                     ui.add_space(28.0);
                     // pill navigation
@@ -689,6 +713,8 @@ impl eframe::App for KdApp {
         // ---- sidebar ----
         egui::SidePanel::left("providers")
             .default_width(272.0)
+            .resizable(true)
+            .width_range(200.0..=400.0)
             .frame(
                 Frame::new()
                     .fill(Color32::from_rgba_premultiplied(23, 28, 32, 195))
@@ -849,7 +875,7 @@ impl KdApp {
             // hero: active opencode model
             glass_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("ACTIVE OPENCODE MODEL").size(11.0).strong().color(C_PRIMARY));
@@ -893,53 +919,59 @@ impl KdApp {
             });
             ui.add_space(16.0);
 
-            // telemetry cards
-            ui.columns(3, |cols| {
-                let w0 = cols[0].available_width();
-                let w1 = cols[1].available_width();
-                let w2 = cols[2].available_width();
-                glass_frame().show(&mut cols[0], |ui| {
-                    ui.set_width(w0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("PROVIDERS").size(11.0).strong().color(C_MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(mono(if healthy_defs.is_empty() { "—" } else { "Healthy" }, 11.0, C_GREEN));
-                        });
+            // telemetry cards (responsive: stack on narrow windows)
+            let tele_cards: Vec<(String, String, Color32, String, String, Option<f64>)> = {
+                let names = healthy_defs.iter().map(|d| d.name).collect::<Vec<_>>().join(", ");
+                let right_limit = match usage_frac {
+                    Some(fr) => format!("{:.0}% left", (1.0 - fr) * 100.0),
+                    None => "Free Tier".to_string(),
+                };
+                vec![
+                    (
+                        "PROVIDERS".to_string(),
+                        if healthy_defs.is_empty() { "—".to_string() } else { "Healthy".to_string() },
+                        C_GREEN,
+                        format!("{} / {}", healthy_defs.len(), DEFS.len()),
+                        if names.is_empty() { "Add keys to connect providers".to_string() } else { names },
+                        None,
+                    ),
+                    (
+                        "OPENROUTER LIMIT".to_string(),
+                        right_limit,
+                        C_PRIMARY,
+                        if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() },
+                        usage_line.clone().unwrap_or_else(|| "Add an OpenRouter key to track spend".to_string()),
+                        usage_frac,
+                    ),
+                    (
+                        "MONTHLY SPEND".to_string(),
+                        "Free Tier".to_string(),
+                        C_WARN,
+                        if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() },
+                        "OpenRouter micro-usage · no paid keys active".to_string(),
+                        None,
+                    ),
+                ]
+            };
+            if ui.available_width() < 780.0 {
+                for card in &tele_cards {
+                    glass_frame().show(ui, |ui| {
+                        telemetry_card_inner(ui, card);
                     });
-                    ui.label(head(format!("{} / {}", healthy_defs.len(), DEFS.len()), 24.0, C_TEXT));
-                    let names = healthy_defs.iter().map(|d| d.name).collect::<Vec<_>>().join(", ");
-                    ui.label(RichText::new(if names.is_empty() { "Add keys to connect providers".to_string() } else { names }).size(12.0).color(C_MUTED));
-                });
-                glass_frame().show(&mut cols[1], |ui| {
-                    ui.set_width(w1);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("OPENROUTER LIMIT").size(11.0).strong().color(C_MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let right = match usage_frac {
-                                Some(fr) => format!("{:.0}% left", (1.0 - fr) * 100.0),
-                                None => "Free Tier".to_string(),
-                            };
-                            ui.label(mono(right, 11.0, C_PRIMARY));
+                    ui.add_space(12.0);
+                }
+            } else {
+                ui.columns(3, |cols| {
+                    let ws: Vec<f32> = (0..3).map(|i| cols[i].available_width()).collect();
+                    for (i, card) in tele_cards.iter().enumerate() {
+                        let w = ws[i];
+                        glass_frame().show(&mut cols[i], |ui| {
+                            ui.set_width(w);
+                            telemetry_card_inner(ui, card);
                         });
-                    });
-                    ui.label(head(if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() }, 24.0, C_TEXT));
-                    if let Some(fr) = usage_frac {
-                        usage_bar(ui, fr, ui.available_width() * 0.92);
                     }
-                    ui.label(RichText::new(usage_line.clone().unwrap_or_else(|| "Add an OpenRouter key to track spend".to_string())).size(12.0).color(C_MUTED));
                 });
-                glass_frame().show(&mut cols[2], |ui| {
-                    ui.set_width(w2);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("MONTHLY SPEND").size(11.0).strong().color(C_MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(mono("Free Tier", 11.0, C_WARN));
-                        });
-                    });
-                    ui.label(head(if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() }, 24.0, C_TEXT));
-                    ui.label(RichText::new("OpenRouter micro-usage · no paid keys active").size(12.0).color(C_MUTED));
-                });
-            });
+            }
             ui.add_space(16.0);
 
             // connected providers + opencode profile
@@ -1027,6 +1059,80 @@ impl KdApp {
         });
     }
 
+    fn model_list_widget(&mut self, ui: &mut Ui, filtered: &[ModelInfo], max_height: Option<f32>) -> Option<String> {
+        let mut clicked: Option<String> = None;
+        let mut area = ScrollArea::vertical().id_salt("models");
+        if let Some(h) = max_height {
+            area = area.max_height(h);
+        }
+        area.show(ui, |ui| {
+            if filtered.is_empty() {
+                ui.label(RichText::new("No models loaded yet — press Refresh or add a key.").color(C_MUTED));
+            }
+            for m in filtered {
+                let suffix = match m.context {
+                    Some(c) => format!("  ({} ctx)", fmt_num(c)),
+                    None => String::new(),
+                };
+                let label = RichText::new(format!("{}{}", m.id, suffix)).color(C_TEXT);
+                if ui.selectable_label(self.selected_model.as_deref() == Some(m.id.as_str()), label).clicked() {
+                    clicked = Some(m.id.clone());
+                }
+            }
+        });
+        clicked
+    }
+
+    fn model_details_widget(&mut self, ui: &mut Ui, models: &[ModelInfo], provider_id: &str) -> Option<String> {
+        let mut clicked: Option<String> = None;
+        let w = ui.available_width();
+        glass_frame().show(ui, |ui| {
+            ui.set_width(w);
+            let sel = self
+                .selected_model
+                .clone()
+                .and_then(|sid| models.iter().find(|m| m.id == sid).cloned());
+            match sel {
+                Some(m) => {
+                    ui.label(head(m.id.clone(), 17.0, C_PRIMARY));
+                    ui.add_space(6.0);
+                    let row = |ui: &mut Ui, k: &str, v: String| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).color(C_MUTED));
+                            ui.label(RichText::new(v).color(C_TEXT));
+                        });
+                    };
+                    row(ui, "context:    ", m.context.map(fmt_num).unwrap_or_else(|| "?".into()));
+                    row(ui, "max output: ", m.max_out.map(fmt_num).unwrap_or_else(|| "?".into()));
+                    if !m.price_in.is_empty() || !m.price_out.is_empty() {
+                        row(ui, "price in:   ", if m.price_in.is_empty() { "-".into() } else { m.price_in.clone() });
+                        row(ui, "price out:  ", if m.price_out.is_empty() { "-".into() } else { m.price_out.clone() });
+                    }
+                    if !m.owned_by.is_empty() {
+                        row(ui, "owned by:   ", m.owned_by.clone());
+                    }
+                    if self.current_model == format!("{}/{}", provider_id, m.id) {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("✓ active in OpenCode").color(C_GREEN).strong());
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if pill_secondary(ui, "Copy Model ID") {
+                            clicked = Some(format!("\u{1}copy:{}", m.id));
+                        }
+                        if pill_primary(ui, "Set Active in OpenCode") {
+                            clicked = Some(format!("\u{1}install:{}", m.id));
+                        }
+                    });
+                }
+                None => {
+                    ui.label(RichText::new("Pick a model from the list.").color(C_MUTED));
+                }
+            }
+        });
+        clicked
+    }
+
     fn ui_models(&mut self, ui: &mut Ui) {
         let def = self.def();
         let has_key = def.env.is_empty() || key_for(&self.keys, def.env).is_some();
@@ -1060,9 +1166,10 @@ impl KdApp {
         ui.add_space(8.0);
 
         let flt = self.search.to_lowercase();
-        let filtered: Vec<&ModelInfo> = models
+        let filtered: Vec<ModelInfo> = models
             .iter()
             .filter(|m| flt.is_empty() || m.id.to_lowercase().contains(&flt))
+            .cloned()
             .collect();
         ui.label(RichText::new(format!("{} models ({} shown)", models.len(), filtered.len())).size(12.0).color(C_MUTED));
         ui.add_space(6.0);
@@ -1105,67 +1212,22 @@ impl KdApp {
         }
 
         let mut clicked: Option<String> = None;
-        ui.columns(2, |cols| {
-            ScrollArea::vertical().id_salt("models").max_width(430.0).show(&mut cols[0], |ui| {
-                if filtered.is_empty() {
-                    ui.label(RichText::new("No models loaded yet — press Refresh or add a key.").color(C_MUTED));
+        if ui.available_width() < 760.0 {
+            clicked = self.model_list_widget(ui, &filtered, Some(240.0));
+            ui.add_space(10.0);
+            if let Some(c2) = self.model_details_widget(ui, &models, def.id) {
+                clicked = Some(c2);
+            }
+        } else {
+            ui.columns(2, |cols| {
+                if let Some(c1) = self.model_list_widget(&mut cols[0], &filtered, None) {
+                    clicked = Some(c1);
                 }
-                for m in &filtered {
-                    let suffix = match m.context {
-                        Some(c) => format!("  ({} ctx)", fmt_num(c)),
-                        None => String::new(),
-                    };
-                    let label = RichText::new(format!("{}{}", m.id, suffix)).color(C_TEXT);
-                    if ui.selectable_label(self.selected_model.as_deref() == Some(m.id.as_str()), label).clicked() {
-                        clicked = Some(m.id.clone());
-                    }
-                }
-            });
-            // details card
-            let detail_w = cols[1].available_width();
-            glass_frame().show(&mut cols[1], |ui| {
-                ui.set_width(detail_w);
-                let sel = self.selected_model.clone().and_then(|sid| models.iter().find(|m| m.id == sid).cloned());
-                match sel {
-                    Some(m) => {
-                        ui.label(RichText::new(&m.id).size(17.0).strong().color(C_CYAN));
-                        ui.add_space(6.0);
-                        let row = |ui: &mut Ui, k: &str, v: String| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(k).color(C_MUTED));
-                                ui.label(RichText::new(v).color(C_TEXT));
-                            });
-                        };
-                        row(ui, "context:    ", m.context.map(fmt_num).unwrap_or_else(|| "?".into()));
-                        row(ui, "max output: ", m.max_out.map(fmt_num).unwrap_or_else(|| "?".into()));
-                        if !m.price_in.is_empty() || !m.price_out.is_empty() {
-                            row(ui, "price in:   ", if m.price_in.is_empty() { "-".into() } else { m.price_in.clone() });
-                            row(ui, "price out:  ", if m.price_out.is_empty() { "-".into() } else { m.price_out.clone() });
-                        }
-                        if !m.owned_by.is_empty() {
-                            row(ui, "owned by:   ", m.owned_by.clone());
-                        }
-                        let is_current = self.current_model == format!("{}/{}", def.id, m.id);
-                        if is_current {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("✓ active in OpenCode").color(C_GREEN).strong());
-                        }
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if pill_secondary(ui, "Copy Model ID") {
-                                clicked = Some(format!("\u{1}copy:{}", m.id));
-                            }
-                            if pill_primary(ui, "Set Active in OpenCode") {
-                                clicked = Some(format!("\u{1}install:{}", m.id));
-                            }
-                        });
-                    }
-                    None => {
-                        ui.label(RichText::new("Pick a model from the list.").color(C_MUTED));
-                    }
+                if let Some(c2) = self.model_details_widget(&mut cols[1], &models, def.id) {
+                    clicked = Some(c2);
                 }
             });
-        });
+        }
         if let Some(c) = clicked {
             if let Some(mid) = c.strip_prefix("\u{1}copy:") {
                 ui.ctx().copy_text(mid.to_string());
@@ -1222,13 +1284,14 @@ impl KdApp {
                 ui.label(RichText::new("current key: not set").color(C_MUTED));
             }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("API Key:").color(C_TEXT));
+                let input_w = (ui.available_width() * 0.55).clamp(180.0, 420.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.key_input)
                         .password(!self.show_key)
                         .hint_text("paste API key…")
-                        .desired_width(420.0),
+                        .desired_width(input_w),
                 );
                 let eye = if self.show_key { "Hide" } else { "Show" };
                 if ui.button(eye).clicked() {
@@ -1236,7 +1299,7 @@ impl KdApp {
                 }
             });
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if pill_secondary(ui, "Test Connection") {
                     let candidate = if !self.key_input.trim().is_empty() {
                         self.key_input.trim().to_string()
@@ -1300,14 +1363,52 @@ impl KdApp {
     }
 }
 
+fn setup_fonts(ctx: &Context) {
+    // Bundled design fonts: Plus Jakarta Sans (headings), Inter (body),
+    // JetBrains Mono (model ids / telemetry). Falls back to defaults.
+    let mut fonts = egui::FontDefinitions::default();
+    let mut add = |name: &str, bytes: &'static [u8]| {
+        fonts.font_data.insert(name.to_string(), egui::FontData::from_static(bytes).into());
+    };
+    add("jakarta-b", include_bytes!("../assets/fonts/PlusJakartaSans-Bold.ttf"));
+    add("jakarta-sb", include_bytes!("../assets/fonts/PlusJakartaSans-SemiBold.ttf"));
+    add("jakarta-xb", include_bytes!("../assets/fonts/PlusJakartaSans-ExtraBold.ttf"));
+    add("inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"));
+    add("inter-sb", include_bytes!("../assets/fonts/Inter-SemiBold.ttf"));
+    add("jbmono", include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"));
+    add("jbmono-b", include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"));
+    fonts.families.insert(
+        egui::FontFamily::Name("headline".into()),
+        vec!["jakarta-b".into(), "jakarta-sb".into(), "inter".into()],
+    );
+    if let Some(p) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        p.insert(0, "inter-sb".into());
+        p.insert(0, "inter".into());
+    }
+    if let Some(m) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        m.insert(0, "jbmono-b".into());
+        m.insert(0, "jbmono".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--version" || a == "-V" || a == "version") {
         println!("kd Free AI {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let arg_val = |name: &str| -> Option<f32> {
+        let args: Vec<String> = std::env::args().collect();
+        args.windows(2)
+            .find(|w| w[0] == name)
+            .and_then(|w| w[1].parse().ok())
+    };
+    let win_w = arg_val("--width").unwrap_or(1220.0);
+    let win_h = arg_val("--height").unwrap_or(780.0);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1220.0, 780.0])
+            .with_inner_size([win_w, win_h])
+            .with_min_inner_size([680.0, 520.0])
             .with_title("kd Free AI"),
         ..Default::default()
     };
@@ -1315,33 +1416,135 @@ fn main() -> eframe::Result<()> {
         "kd Free AI",
         options,
         Box::new(|cc| {
-            // Bundled design fonts: Plus Jakarta Sans (headings), Inter (body),
-            // JetBrains Mono (model ids / telemetry). Falls back to defaults.
-            let mut fonts = egui::FontDefinitions::default();
-            let mut add = |name: &str, bytes: &'static [u8]| {
-                fonts.font_data.insert(name.to_string(), egui::FontData::from_static(bytes).into());
-            };
-            add("jakarta-b", include_bytes!("../assets/fonts/PlusJakartaSans-Bold.ttf"));
-            add("jakarta-sb", include_bytes!("../assets/fonts/PlusJakartaSans-SemiBold.ttf"));
-            add("jakarta-xb", include_bytes!("../assets/fonts/PlusJakartaSans-ExtraBold.ttf"));
-            add("inter", include_bytes!("../assets/fonts/Inter-Regular.ttf"));
-            add("inter-sb", include_bytes!("../assets/fonts/Inter-SemiBold.ttf"));
-            add("jbmono", include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"));
-            add("jbmono-b", include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"));
-            fonts.families.insert(
-                egui::FontFamily::Name("headline".into()),
-                vec!["jakarta-b".into(), "jakarta-sb".into(), "inter".into()],
-            );
-            if let Some(p) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                p.insert(0, "inter-sb".into());
-                p.insert(0, "inter".into());
-            }
-            if let Some(m) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                m.insert(0, "jbmono-b".into());
-                m.insert(0, "jbmono".into());
-            }
-            cc.egui_ctx.set_fonts(fonts);
+            setup_fonts(&cc.egui_ctx);
             Ok(Box::new(KdApp::default()))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    fn click_label(harness: &mut Harness<'_, KdApp>, label: &str) {
+        harness.step(); // refresh layout/access-tree rects before querying
+        let nodes: Vec<_> = harness.get_all_by_label(label).collect();
+        assert!(!nodes.is_empty(), "no widget labelled {:?}", label);
+        nodes[0].click();
+        harness.step();
+    }
+
+    #[test]
+    fn full_workflow_clicks_and_responsive() {
+        // isolated HOME so the real keys/config are never touched
+        let home = std::env::temp_dir().join("kdtest_home_gui");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".kd_ai")).unwrap();
+        std::fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
+        std::fs::write(home.join(".kd_ai").join("keys.env"), "# test\n").unwrap();
+        std::env::set_var("HOME", &home);
+
+        let make_harness = |w: f32, h: f32| {
+            Harness::builder()
+                .with_size(egui::Vec2::new(w, h))
+                .with_max_steps(12)
+                .build_eframe(|cc| {
+                    setup_fonts(&cc.egui_ctx);
+                    KdApp::default()
+                })
+        };
+
+        // ---------- desktop size ----------
+        let mut harness = make_harness(1220.0, 780.0);
+        harness.step();
+        // inject deterministic provider data (no network dependence)
+        harness.state_mut().states.insert(
+            "groq".to_string(),
+            ProviderState {
+                status: Some(true),
+                models: vec![
+                    ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: Some(4096), price_in: "0.01".into(), price_out: "0.02".into(), owned_by: "test".into() },
+                    ModelInfo { id: "mixtral-test-8x7b".into(), context: Some(32_768), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new() },
+                ],
+            },
+        );
+        harness.step();
+        assert_eq!(harness.state().tab, Tab::Home);
+        assert!(harness.query_by_label("Connected Providers").is_some(), "home renders connected providers");
+
+        // nav: Home -> Providers & Models
+        click_label(&mut harness, "Providers & Models");
+        assert_eq!(harness.state().tab, Tab::Models);
+
+        // sidebar: pick Groq (leftmost "Groq" node = sidebar card)
+        {
+            let nodes: Vec<_> = harness.get_all_by_label("Groq").collect();
+            assert!(!nodes.is_empty());
+            let sidebar = nodes.iter().min_by(|a, b| a.rect().left().partial_cmp(&b.rect().left()).unwrap()).unwrap();
+            sidebar.click();
+        }
+        harness.step();
+        assert_eq!(harness.state().def().id, "groq");
+
+        // model list: select the injected model
+        click_label(&mut harness, "llama-test-70b  (131,072 ctx)");
+        assert_eq!(harness.state().selected_model.as_deref(), Some("llama-test-70b"));
+
+        // details: copy model id
+        click_label(&mut harness, "Copy Model ID");
+        assert!(harness.state().message.as_ref().map(|(m, _)| m.contains("Copied")).unwrap_or(false));
+
+        // details: install to opencode (writes temp-HOME config)
+        click_label(&mut harness, "Set Active in OpenCode");
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(opencode_cfg_path()).unwrap()).unwrap();
+        assert_eq!(cfg["model"], "groq/llama-test-70b");
+        assert_eq!(harness.state().current_model, "groq/llama-test-70b");
+
+        // nav: Add API Key -> type a key -> save
+        click_label(&mut harness, "Add API Key");
+        assert_eq!(harness.state().tab, Tab::Keys);
+        let inputs: Vec<_> = harness.get_all_by_role(egui::accesskit::Role::PasswordInput).collect();
+        assert_eq!(inputs.len(), 1, "exactly one text input on keys page");
+        inputs[0].click();
+        inputs[0].type_text("gsk_fake_test_key");
+        harness.step();
+        assert_eq!(harness.state().key_input, "gsk_fake_test_key");
+        click_label(&mut harness, "Save API Key");
+        let keys_file = std::fs::read_to_string(keys_path()).unwrap();
+        assert!(keys_file.contains("GROQ_API_KEY=gsk_fake_test_key"), "key persisted: {}", keys_file);
+
+        // nav: Guide shows signup link for groq
+        click_label(&mut harness, "Guide");
+        assert_eq!(harness.state().tab, Tab::Guide);
+        assert!(harness.query_by_label_contains("console.groq").is_some(), "guide signup link visible");
+
+        // back Home
+        click_label(&mut harness, "Home");
+        assert_eq!(harness.state().tab, Tab::Home);
+        assert!(harness.query_by_label("OpenCode Profile").is_some());
+
+        drop(harness);
+
+        // ---------- responsive: small windows still usable ----------
+        for (w, h) in [(820.0, 600.0), (700.0, 540.0)] {
+            let mut harness = make_harness(w, h);
+            harness.step();
+            harness.state_mut().states.insert(
+                "groq".to_string(),
+                ProviderState {
+                    status: Some(true),
+                    models: vec![ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new() }],
+                },
+            );
+            harness.step();
+            click_label(&mut harness, "Providers & Models");
+            assert_eq!(harness.state().tab, Tab::Models, "models tab at {}x{}", w, h);
+            click_label(&mut harness, "Add API Key");
+            assert_eq!(harness.state().tab, Tab::Keys, "keys tab at {}x{}", w, h);
+            click_label(&mut harness, "Home");
+            assert_eq!(harness.state().tab, Tab::Home, "home tab at {}x{}", w, h);
+        }
+    }
 }
