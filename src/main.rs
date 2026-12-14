@@ -20,10 +20,28 @@ fn keys_path() -> PathBuf {
 }
 
 fn opencode_config_path() -> PathBuf {
-    PathBuf::from(home())
-        .join(".config")
-        .join("opencode")
-        .join("opencode.json(c)")
+    let dir = PathBuf::from(home()).join(".config").join("opencode");
+    for name in ["opencode.jsonc", "opencode.json", "opencode.json(c)"] {
+        let p = dir.join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    dir.join("opencode.jsonc")
+}
+
+/// Primary config file plus any other existing config filenames (mirrored
+/// with identical content so every OpenCode version finds the providers).
+fn opencode_config_paths() -> Vec<PathBuf> {
+    let dir = PathBuf::from(home()).join(".config").join("opencode");
+    let mut v = vec![opencode_config_path()];
+    for name in ["opencode.jsonc", "opencode.json", "opencode.json(c)"] {
+        let p = dir.join(name);
+        if p.exists() && !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v
 }
 
 // ---------- key storage (keys.env) ----------
@@ -107,11 +125,19 @@ fn jq(args: &[&str]) -> String {
 // ---------- opencode config handling ----------
 
 fn write_opencode_config(content: &str) {
-    if let Some(dir) = opencode_config_path().parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let trimmed = content.trim_end().to_string();
-    std::fs::write(opencode_config_path(), format!("{}\n", trimmed)).unwrap();
+    let text = format!("{}\n", trimmed);
+    for path in opencode_config_paths() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&path, &text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
 }
 
 fn ensure_opencode_config() {
@@ -1254,13 +1280,19 @@ fn cmd_add(id: &str) {
         store_key(def.env, &key);
     }
     ensure_opencode_config();
+    let apikey = if def.env.is_empty() {
+        String::new()
+    } else {
+        load_key(def.env).unwrap_or_else(|| format!("{{env:{}}}", def.env))
+    };
     let mut args: Vec<&str> = vec![
         "--arg", "id", id,
         "--arg", "envv", def.env,
         "--arg", "pkg", &def.pkg,
         "--arg", "base", &base,
+        "--arg", "apikey", &apikey,
     ];
-    args.push(r#".providers[$id] = {name: $id, env: [$envv], package: $pkg, settings: {baseURL: $base}, models: {default: {}}}"#);
+    args.push(r#".providers[$id] = {name: $id, env: (if $envv == "" then [] else [$envv] end), package: $pkg, settings: ({baseURL: $base} + (if $apikey == "" then {} else {apiKey: $apikey} end)), models: {default: {}}}"#);
     let out = jq(&args);
     write_opencode_config(&out);
     cmd_use(id);

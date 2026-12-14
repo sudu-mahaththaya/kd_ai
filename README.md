@@ -5,7 +5,7 @@ CLI tool to manage free AI provider API keys and bind them into OpenCode.
 - Keys are stored in `~/.kd_ai/keys.env` (as `KEY=value` lines). The file is
   loaded automatically by the tool; you can also export the vars yourself.
 - Provider bindings are written into the OpenCode global config
-  `~/.config/opencode/opencode.json(c)` (merged with `jq`).
+  `~/.config/opencode/opencode.jsonc` (merged with `jq`).
 
 ## Install
 

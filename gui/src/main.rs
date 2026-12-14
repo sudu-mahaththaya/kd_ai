@@ -2,7 +2,7 @@
 // provider API keys, browse models, see limits, and install models into
 // OpenCode. Shares storage with the kd_ai CLI:
 //   keys:        ~/.kd_ai/keys.env          (KEY=value lines, mode 600)
-//   opencodecfg: ~/.config/opencode/opencode.json(c)
+//   opencodecfg: ~/.config/opencode/opencode.jsonc
 
 use eframe::egui::{
     self, Align, Color32, Context, CornerRadius, Frame, Layout, Margin, RichText,
@@ -83,11 +83,32 @@ fn keys_path() -> PathBuf {
     PathBuf::from(home()).join(".kd_ai").join("keys.env")
 }
 
+fn opencode_cfg_dir() -> PathBuf {
+    PathBuf::from(home()).join(".config").join("opencode")
+}
+
 fn opencode_cfg_path() -> PathBuf {
-    PathBuf::from(home())
-        .join(".config")
-        .join("opencode")
-        .join("opencode.json(c)")
+    let dir = opencode_cfg_dir();
+    for name in ["opencode.jsonc", "opencode.json", "opencode.json(c)"] {
+        let p = dir.join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    dir.join("opencode.jsonc")
+}
+
+/// Primary config plus any other existing config filenames (mirrored).
+fn opencode_cfg_paths() -> Vec<PathBuf> {
+    let dir = opencode_cfg_dir();
+    let mut v = vec![opencode_cfg_path()];
+    for name in ["opencode.jsonc", "opencode.json", "opencode.json(c)"] {
+        let p = dir.join(name);
+        if p.exists() && !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v
 }
 
 fn load_keys() -> Vec<(String, String)> {
@@ -166,23 +187,42 @@ fn current_model() -> String {
 
 /// Install a model into the OpenCode config (same format as the kd_ai CLI).
 fn install_to_opencode(def: &Def, model_id: &str) -> Result<String, String> {
-    let path = opencode_cfg_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let mut cfg: serde_json::Value = match std::fs::read_to_string(&path) {
-        Ok(content) if !content.trim().is_empty() => {
-            serde_json::from_str(&content).map_err(|e| format!("config parse: {}", e))?
+    // read the richest existing config (prefer one that already has providers)
+    let mut cfg: Option<serde_json::Value> = None;
+    for cand in opencode_cfg_paths() {
+        if let Ok(content) = std::fs::read_to_string(&cand) {
+            if content.trim().is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+                let has_providers = v.get("providers").and_then(|x| x.as_object()).is_some();
+                if has_providers || cfg.is_none() {
+                    cfg = Some(v);
+                    if has_providers {
+                        break;
+                    }
+                }
+            }
         }
-        _ => serde_json::json!({ "$schema": "https://opencode.ai/config.json" }),
-    };
+    }
+    let mut cfg = cfg.unwrap_or_else(|| serde_json::json!({ "$schema": "https://opencode.ai/config.json" }));
     let obj = cfg.as_object_mut().ok_or("config is not a JSON object")?;
+    if !obj.contains_key("$schema") {
+        obj.insert("$schema".to_string(), serde_json::json!("https://opencode.ai/config.json"));
+    }
     let providers = obj.entry("providers").or_insert_with(|| serde_json::json!({}));
+    let keys = load_keys();
+    let mut settings = serde_json::json!({ "baseURL": def.base });
+    if !def.env.is_empty() {
+        let apikey = key_for(&keys, def.env)
+            .unwrap_or_else(|| format!("{{env:{}}}", def.env));
+        settings["apiKey"] = serde_json::Value::String(apikey);
+    }
     let entry = serde_json::json!({
         "name": def.id,
         "env": if def.env.is_empty() { serde_json::json!([]) } else { serde_json::json!([def.env]) },
         "package": def.pkg,
-        "settings": { "baseURL": def.base },
+        "settings": settings,
         "models": { "default": {} }
     });
     providers
@@ -192,7 +232,18 @@ fn install_to_opencode(def: &Def, model_id: &str) -> Result<String, String> {
     let model_ref = format!("{}/{}", def.id, model_id);
     obj.insert("model".to_string(), serde_json::Value::String(model_ref.clone()));
     let pretty = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, pretty + "\n").map_err(|e| e.to_string())?;
+    let text = pretty + "\n";
+    for path in opencode_cfg_paths() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
     Ok(model_ref)
 }
 
