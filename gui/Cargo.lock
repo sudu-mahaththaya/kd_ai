@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "kd_free_ai"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "egui_kittest",

@@ -157,18 +157,20 @@ struct Def {
 fn provider_def(id: &str) -> Option<Def> {
     match id {
         "felo" => Some(Def {
-            base: "https://openapi.felo.ai".to_string(),
-            pkg: "@opencode/ai/providers/anthropic-compatible".to_string(),
+            // Felo's OpenAI-compatible API lives under /api/v1 (the bare
+            // host serves a website; /v1/* needs signed requests).
+            base: "https://openapi.felo.ai/api/v1".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
             env: "FELOTOKEN",
         }),
-        "chutes" => Some(Def {
-            base: "https://llm.chutes.ai/v1".to_string(),
-            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
-            env: "CHUTES_API_KEY",
-        }),
         "google" => Some(Def {
-            base: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
-            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            // Native Gemini API: provider id "google" collides with
+            // OpenCode's catalog provider, whose native package wins over
+            // a custom openai-compatible entry and double-prefixes paths
+            // when mixed with the /openai base. Native base + bare model
+            // keys is the combination that actually works end to end.
+            base: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            pkg: "@opencode/ai/providers/google".to_string(),
             env: "GOOGLE_API_KEY",
         }),
         "groq" => Some(Def {
@@ -235,7 +237,6 @@ struct Guide {
 fn provider_guide(id: &str) -> Option<Guide> {
     let g = match id {
         "felo" => Guide { signup: "https://openapi.felo.ai", steps: "Sign in, open API settings, create a key. Put it in FELOTOKEN." },
-        "chutes" => Guide { signup: "https://chutes.ai/account/access/", steps: "Sign up, open Access, create an API key (CHUTES_API_KEY)." },
         "google" => Guide { signup: "https://aistudio.google.com/app/apikey", steps: "AI Studio: Create API key (GOOGLE_API_KEY). Free tier, no card." },
         "groq" => Guide { signup: "https://console.groq.com/keys", steps: "Groq Console: API Keys, create key (GROQ_API_KEY). Free tier, no card." },
         "openrouter" => Guide { signup: "https://openrouter.ai/settings/keys", steps: "Sign up (:free models need no card), create key (OPENROUTER_API_KEY)." },
@@ -245,7 +246,7 @@ fn provider_guide(id: &str) -> Option<Guide> {
         "sambanova" => Guide { signup: "https://cloud.sambanova.ai/apis", steps: "Sign up, API keys section, create key (SAMBANOVA_API_KEY)." },
         "huggingface" => Guide { signup: "https://huggingface.co/settings/tokens", steps: "Create a token with Inference permission (HF_TOKEN)." },
         "cloudflare" => Guide { signup: "https://dash.cloudflare.com/profile/api-tokens", steps: "Create token with Workers AI permission (CF_API_TOKEN); also set CF_ACCOUNT_ID from any account URL in the dashboard." },
-        "pollinations" => Guide { signup: "(none)", steps: "Free anonymous API — no sign-up, no key needed." },
+        "pollinations" => Guide { signup: "(none)", steps: "Free anonymous API — no sign-up, no key needed. Anonymous tier caps prompts (~16k chars) — too small for coding agents; use another provider for agent work." },
         "kdx" => Guide { signup: "(your own kdx service)", steps: "Set KDX_API_KEY and provide the base URL when adding." },
         _ => return None,
     };
@@ -320,12 +321,23 @@ fn curl_status(url: &str, headers: &[(&str, String)]) -> u16 {
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
 }
 
+/// Auth header for a provider URL (Gemini's native API wants
+/// `x-goog-api-key`, everything else takes a Bearer token).
+fn auth_header_for(url: &str, key: &str) -> (&'static str, String) {
+    if url.contains("generativelanguage.googleapis.com") {
+        ("x-goog-api-key", key.to_string())
+    } else {
+        ("Authorization", format!("Bearer {}", key))
+    }
+}
+
 /// GET a URL with the provider's key and return the response body.
 fn curl_get(url: &str, key: &str) -> Option<String> {
     let mut cmd = Command::new("curl");
     cmd.arg("-s").arg("-m").arg("10");
     if !key.is_empty() {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", key));
+        let (hk, hv) = auth_header_for(url, key);
+        cmd.arg("-H").arg(format!("{}: {}", hk, hv));
     }
     cmd.arg(url);
     let out = run(&mut cmd);
@@ -342,7 +354,8 @@ fn curl_post_headers(url: &str, key: &str, body: &str) -> Option<String> {
     let mut cmd = Command::new("curl");
     cmd.arg("-s").arg("-i").arg("-m").arg("20").arg("-X").arg("POST");
     if !key.is_empty() {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", key));
+        let (hk, hv) = auth_header_for(url, key);
+        cmd.arg("-H").arg(format!("{}: {}", hk, hv));
     }
     cmd.arg("-H").arg("Content-Type: application/json").arg("-d").arg(body).arg(url);
     let out = run(&mut cmd);
@@ -358,12 +371,30 @@ fn json_escape(x: &str) -> String {
     x.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// First chat-suitable model of a provider (skips audio/embedding/tts).
+/// Providers where only completely-free models may be used. Their paid
+/// models are never synced/picked (balance-required providers such as
+/// Chutes are not supported at all).
+fn free_only_provider(id: &str) -> bool {
+    matches!(id, "openrouter" | "felo")
+}
+
+/// A model is completely free when its id marks it `:free` (OpenRouter /
+/// Felo convention) or the provider reports zero input + output price.
+fn is_free_model(m: &ModelInfo) -> bool {
+    if m.id.ends_with(":free") {
+        return true;
+    }
+    let zero = |s: &str| !s.is_empty() && s.parse::<f64>().map(|v| v == 0.0).unwrap_or(false);
+    zero(&m.price_in) && zero(&m.price_out)
+}
+
+/// First chat-suitable model of a provider (skips audio/embedding/tts/...).
 fn first_chat_model(id: &str) -> Option<String> {
-    let bad = ["whisper", "tts", "embed", "audio", "image", "guard"];
-    fetch_models(id)
-        .into_iter()
-        .find(|m| !bad.iter().any(|b| m.to_lowercase().contains(b)))
+    let free_only = free_only_provider(id);
+    fetch_model_details(id)
+        .iter()
+        .find(|m| !m.non_chat && (!free_only || is_free_model(m)))
+        .map(|m| m.id.clone())
 }
 
 /// Probe live rate-limit headers with one tiny completion request.
@@ -587,7 +618,7 @@ fn check_provider(id: &str) -> bool {
         let bearer: Vec<(&str, String)> = if key.is_empty() {
             Vec::new()
         } else {
-            vec![("Authorization", format!("Bearer {}", key))]
+            vec![auth_header_for(&url, &key)]
         };
         let apikey: Vec<(&str, String)> = if key.is_empty() {
             Vec::new()
@@ -666,28 +697,6 @@ fn sub_env(s: &str) -> String {
     out
 }
 
-/// First model id advertised by a provider's /models endpoint.
-fn first_model_id(id: &str) -> Option<String> {
-    for (pid, base, envn) in provider_entries() {
-        if pid != id {
-            continue;
-        }
-        let key = load_key(&envn)?;
-        let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
-        let body = curl_get(&url, &key)?;
-        // Only parse if the response is JSON (some providers return HTML).
-        if !body.trim_start().starts_with('{') {
-            continue;
-        }
-        let mid = jq_stdin(r#".data[0].id // empty"#, &body);
-        let mid = mid.trim().to_string();
-        if !mid.is_empty() {
-            return Some(mid);
-        }
-    }
-    None
-}
-
 /// All model ids advertised by a provider's /models endpoint (may be empty).
 fn fetch_models(id: &str) -> Vec<String> {
     for (pid, base, envn) in provider_entries() {
@@ -725,6 +734,15 @@ struct ModelInfo {
     price_in: String,
     price_out: String,
     owned_by: String,
+    /// True when the model clearly is not a chat model (TTS/embedding/...).
+    non_chat: bool,
+}
+
+/// Ids that are never chat-completion models, whatever the API claims.
+fn is_nonchat_id(id: &str) -> bool {
+    let bad = ["whisper", "tts", "embed", "audio", "speech", "guard", "rerank", "transcription", "moderation", "image", "orpheus"];
+    let l = id.to_lowercase();
+    bad.iter().any(|b| l.contains(b))
 }
 
 fn fmt_num(n: u64) -> String {
@@ -739,7 +757,55 @@ fn fmt_num(n: u64) -> String {
     out
 }
 
-/// Model ids + whatever details the provider reports (context, limits, price).
+/// Model ids + whatever details a provider's /models endpoint reports.
+/// Returns None when the endpoint is unreachable or not JSON (then callers
+/// keep whatever models are already in the OpenCode config).
+fn fetch_details_from(base: &str, key: &str) -> Option<Vec<ModelInfo>> {
+    let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
+    let body = curl_get(&url, key)?;
+    if !body.trim_start().starts_with('{') {
+        return None;
+    }
+    // OpenAI-compatible shape (.data[]) first; Gemini native shape
+    // (.models[] with name/inputTokenLimit) as fallback.
+    let filter = r#".data[]? | [(.id // ""), (.context_length // .context_window // .max_model_len // ""), (.max_completion_tokens // .max_output_tokens // .top_provider.max_completion_tokens // ""), (.pricing.prompt // .price.input.usd // ""), (.pricing.completion // .price.output.usd // ""), (.owned_by // ""), (((.output_modalities // []) | if type == "array" then join(",") else "" end) as $mods | if $mods != "" then $mods else (.model_kind // "") end)] | @tsv"#;
+    let mut out = jq_stdin(filter, &body);
+    if out.trim().is_empty() {
+        let native = r#".models[]? | [(.name // ""), (.inputTokenLimit // ""), (.outputTokenLimit // ""), "", "", "", (if ((.supportedGenerationMethods // []) | index("generateContent")) then "text" else "other" end)] | @tsv"#;
+        out = jq_stdin(native, &body);
+    }
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let get = |i: usize| f.get(i).copied().unwrap_or("").trim().to_string();
+        let mid = get(0);
+        if mid.is_empty() {
+            continue;
+        }
+        let modalities = get(6);
+        // output_modalities ("text",...) or Felo-style model_kind
+        // ("chat" is chat; "audio_speech"/"image_generation" are not).
+        let non_chat = is_nonchat_id(&mid)
+            || (!modalities.is_empty()
+                && !modalities.split(',').any(|m| m.trim() == "text" || m.trim() == "chat"));
+        v.push(ModelInfo {
+            id: mid,
+            context: get(1).parse().ok(),
+            max_out: get(2).parse().ok(),
+            price_in: get(3),
+            price_out: get(4),
+            owned_by: get(5),
+            non_chat,
+        });
+    }
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// Model details for a provider already present in the OpenCode config.
 fn fetch_model_details(id: &str) -> Vec<ModelInfo> {
     for (pid, base, envn) in provider_entries() {
         if pid != id {
@@ -753,36 +819,206 @@ fn fetch_model_details(id: &str) -> Vec<ModelInfo> {
                 None => return Vec::new(),
             }
         };
-        let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
-        let body = match curl_get(&url, &key) {
-            Some(b) => b,
-            None => return Vec::new(),
-        };
-        if !body.trim_start().starts_with('{') {
-            return Vec::new();
-        }
-        let filter = r#".data[]? | [(.id // ""), (.context_length // .context_window // ""), (.max_completion_tokens // ""), (.pricing.prompt // .price.input.usd // ""), (.pricing.completion // .price.output.usd // ""), (.owned_by // "")] | @tsv"#;
-        let out = jq_stdin(filter, &body);
-        let mut v = Vec::new();
-        for line in out.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            let get = |i: usize| f.get(i).copied().unwrap_or("").trim().to_string();
-            let mid = get(0);
-            if mid.is_empty() {
-                continue;
-            }
-            v.push(ModelInfo {
-                id: mid,
-                context: get(1).parse().ok(),
-                max_out: get(2).parse().ok(),
-                price_in: get(3),
-                price_out: get(4),
-                owned_by: get(5),
-            });
-        }
-        return v;
+        return fetch_details_from(&base, &key).unwrap_or_default();
     }
     Vec::new()
+}
+
+// ---------- syncing real models into the OpenCode config ----------
+//
+// OpenCode only offers models that are either in its built-in catalog
+// (models.dev) or listed under providers.<id>.models in opencode.jsonc.
+// Providers that are not in the catalog (pollinations, custom kdx, ...)
+// therefore showed nothing but a placeholder. Syncing writes every real
+// chat model the provider reports into that map so `/models` in OpenCode
+// shows them all, with correct ids (and limits when reported).
+
+/// Google-style ids arrive as `models/<id>`; the OpenCode key is the bare
+/// id. No `modelID` override is written for them (it would double-prefix
+/// the request path in OpenCode's native Google package).
+fn strip_models_prefix(id: &str) -> (&str, bool) {
+    match id.strip_prefix("models/") {
+        Some(rest) => (rest, true),
+        None => (id, false),
+    }
+}
+
+fn model_entry_json(m: &ModelInfo, _had_prefix: bool) -> String {
+    // NOTE: never write modelID here. For `models/<id>` ids (Google) the
+    // bare key is what OpenCode's catalog/native package expects; writing
+    // modelID=models/<id> makes it request models/models/<id> (404).
+    let mut parts: Vec<String> = Vec::new();
+    let mut limits: Vec<String> = Vec::new();
+    if let Some(c) = m.context {
+        limits.push(format!("\"context\":{}", c));
+    }
+    if let Some(o) = m.max_out {
+        limits.push(format!("\"output\":{}", o));
+    }
+    if !limits.is_empty() {
+        parts.push(format!("\"limit\":{{{}}}", limits.join(",")));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+/// Fetch a provider's models and merge the chat ones into
+/// `providers.<id>.models` in the OpenCode config. Existing custom entries
+/// are kept; the legacy empty `default` placeholder is dropped.
+/// Returns the number of chat models synced.
+fn sync_models_for(id: &str, base: &str, key: &str) -> Result<usize, String> {
+    let details = fetch_details_from(base, key)
+        .ok_or_else(|| "could not fetch a model list from this provider".to_string())?;
+    // Free-only providers (OpenRouter, Felo): strictly `:free`/zero-price
+    // models are usable. Paid models are written as disabled so they
+    // disappear from OpenCode's picker even when they come from the
+    // built-in catalog (OpenRouter). The returned count is free models.
+    let free_only = free_only_provider(id);
+    let chat: Vec<&ModelInfo> = details.iter().filter(|m| !m.non_chat).collect();
+    if chat.is_empty() {
+        return Err("provider reported no chat models".to_string());
+    }
+    let free_count = chat.iter().filter(|m| is_free_model(m)).count();
+    if free_only && free_count == 0 {
+        return Err("provider reported no free chat models".to_string());
+    }
+    // Write an entry for EVERY fetched model: enabled ones normally,
+    // everything else (non-chat, or paid on free-only providers) as
+    // disabled so catalog copies of TTS/embeddings/paid models also
+    // disappear from OpenCode's picker.
+    let mut entries = String::from("{");
+    for (i, m) in details.iter().enumerate() {
+        if i > 0 {
+            entries.push(',');
+        }
+        let (k, had) = strip_models_prefix(&m.id);
+        let enabled = !m.non_chat && (!free_only || is_free_model(m));
+        let entry = if enabled {
+            model_entry_json(m, had)
+        } else {
+            "{\"disabled\":true}".to_string()
+        };
+        entries.push_str(&format!("\"{}\":{}", json_escape(k), entry));
+    }
+    // Catalog-only paid models that OpenRouter's /models API never
+    // returns (so the loop above cannot disable them).
+    if id == "openrouter" {
+        for extra in ["google/lyria-3-clip-preview", "google/lyria-3-pro-preview"] {
+            entries.push_str(&format!(",\"{}\":{{\"disabled\":true}}", json_escape(extra)));
+        }
+    }
+    entries.push('}');
+    ensure_opencode_config();
+    // Free-only providers REPLACE the models map (so previously synced
+    // paid models disappear); other providers merge, keeping any custom
+    // entries the user added by hand.
+    let filter = if free_only {
+        r#".providers[$id].models = $models"#
+    } else {
+        r#".providers[$id].models = ((.providers[$id].models // {}) * $models) | .providers[$id].models |= with_entries(.key as $k | if ($models | has($k)) and ((.value | type) == "object") and (((.value.modelID // "") | type) == "string") and ((.value.modelID // "") | startswith("models/")) then del(.value.modelID) else . end) | if .providers[$id].models.default == {} then del(.providers[$id].models.default) else . end"#
+    };
+    let args: Vec<&str> = vec!["--arg", "id", id, "--argjson", "models", &entries, filter];
+    let out = jq(&args);
+    write_opencode_config(&out);
+    Ok(if free_only { free_count } else { chat.len() })
+}
+
+/// Model keys currently listed for a provider in the OpenCode config
+/// (the legacy `default` placeholder is not counted).
+fn configured_model_keys(id: &str) -> Vec<String> {
+    ensure_opencode_config();
+    let out = jq(&["-r", "--arg", "id", id, r#"((.providers[$id].models // {}) | to_entries[] | select(.key != "default" and ((.value.disabled // false) != true)) | .key) // empty"#]);
+    out.lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Pick a sensible default model from a list of model ids. For free-only
+/// providers only `:free` models are ever picked.
+fn pick_default_model(keys: &[String], free_only: bool) -> Option<String> {
+    const PREFERRED: &[&str] = &[
+        "openai/gpt-oss-120b",
+        "gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+        "gemini-flash-latest",
+        "gemini-2.5-flash",
+        "openai-fast",
+    ];
+    const PREFERRED_FREE: &[&str] = &[
+        "openai/gpt-oss-120b:free",
+        "gpt-oss-120b:free",
+        "muse-ember-1.1:free",
+        "flint-v1.1:free",
+        "nemotron-3.5-lightning:free",
+        "deepseek/deepseek-v4-flash:free",
+    ];
+    if free_only {
+        for p in PREFERRED_FREE {
+            if let Some(k) = keys.iter().find(|k| k.as_str() == *p) {
+                return Some(k.clone());
+            }
+        }
+        return keys.iter().find(|k| k.ends_with(":free")).cloned();
+    }
+    for p in PREFERRED {
+        if let Some(k) = keys.iter().find(|k| k.as_str() == *p) {
+            return Some(k.clone());
+        }
+    }
+    if let Some(k) = keys.iter().find(|k| k.ends_with(":free")) {
+        return Some(k.clone());
+    }
+    keys.first().cloned()
+}
+
+fn active_model_ref() -> String {
+    ensure_opencode_config();
+    jq(&["-r", r#".model // """#]).trim().to_string()
+}
+
+/// True when the configured active model can actually be used.
+fn active_model_valid(cur: &str) -> bool {
+    match cur.split_once('/') {
+        Some((_, m)) => !m.is_empty() && m != "default",
+        None => false,
+    }
+}
+
+/// Set an active model only when the current one is missing or is the
+/// legacy `default` placeholder (never a model anyone chose on purpose).
+/// Picks by provider priority order, then any other configured provider.
+fn ensure_active_model() {
+    let cur = active_model_ref();
+    if active_model_valid(&cur) {
+        return;
+    }
+    let mut order: Vec<String> = Vec::new();
+    for p in ["groq", "google", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "felo", "pollinations", "kdx"] {
+        if !order.iter().any(|x| x == p) {
+            order.push(p.to_string());
+        }
+    }
+    for (pid, _, _) in provider_entries() {
+        if !order.contains(&pid) {
+            order.push(pid);
+        }
+    }
+    for pid in &order {
+        let keys = configured_model_keys(pid);
+        if let Some(mid) = pick_default_model(&keys, free_only_provider(pid)) {
+            println!("active model set to {}", set_model(pid, &mid));
+            return;
+        }
+    }
+    eprintln!("no usable model found yet — add a provider key, then run: kd_ai sync");
+}
+
+/// Best-effort: tell a running OpenCode service to reload its config so
+/// new providers/models appear in `/models` without restarting it.
+fn reload_opencode() {
+    if which("opencode") {
+        let _ = Command::new("opencode").arg("reload").output();
+    }
 }
 
 /// First line of `jq -r <filter>` on `body`, split on tabs.
@@ -810,7 +1046,7 @@ fn openrouter_usage() -> Option<(String, Option<f64>)> {
         let frac = (usage / cap).clamp(0.0, 1.0);
         Some((format!("${:.4} / ${:.2}{}", usage, cap, if free { " (free tier)" } else { "" }), Some(frac)))
     } else if free {
-        Some((format!("${:.4} used • free tier • no spending limit", usage), None))
+        Some((format!("${:.4} used · free tier", usage), None))
     } else {
         Some((format!("${:.4} used", usage), None))
     }
@@ -835,8 +1071,10 @@ enum UiMsg {
 enum DashAction {
     Gui,
     Quit,
+    EasySetup,
     Add(String),
     Check,
+    Sync,
     Doctor,
     Install,
     Monitor,
@@ -874,8 +1112,10 @@ fn tui_run(initial: Screen) -> DashAction {
     };
 
     let main_items: Vec<String> = [
+        "Easy setup — auto-bind free providers + sync models into OpenCode",
         "Use provider / choose model…",
         "Add provider…",
+        "Sync models into OpenCode (refresh model lists)",
         "Refresh status (check providers)",
         "Doctor (diagnose)",
         "Install (copy binary to ~/.local/bin)",
@@ -933,9 +1173,19 @@ fn tui_run(initial: Screen) -> DashAction {
                 } else {
                     None
                 };
+                // Add/Models headers need only a few lines; giving them a
+                // short box leaves more room for the list below. On very
+                // short terminals the main header shrinks too.
+                let header_h = if matches!(screen, Screen::Add | Screen::Models(_)) {
+                    6
+                } else if f.area().height < 22 {
+                    10
+                } else {
+                    13
+                };
                 let mut constraints = vec![
                     Constraint::Length(1),
-                    Constraint::Length(13),
+                    Constraint::Length(header_h),
                     Constraint::Min(0),
                 ];
                 if gauge_frac.is_some() {
@@ -1036,7 +1286,7 @@ fn tui_run(initial: Screen) -> DashAction {
                             )));
                         } else if statuses.is_empty() {
                             lines.push(Line::from(Span::styled(
-                                "providers: none configured (Add provider…)",
+                                "no providers yet — choose Easy setup (auto) or Add provider… below",
                                 gray,
                             )));
                         } else {
@@ -1303,18 +1553,21 @@ fn tui_run(initial: Screen) -> DashAction {
                 }
                 KeyCode::PageUp => sel_main = sel_main.saturating_sub(5),
                 KeyCode::Enter => match sel_main {
-                    0 => screen = Screen::Providers,
-                    1 => screen = Screen::Add,
-                    2 => break DashAction::Check,
-                    3 => break DashAction::Doctor,
-                    4 => break DashAction::Install,
-                    5 => break DashAction::Gui,
-                    6 => break DashAction::Monitor,
+                    0 => break DashAction::EasySetup,
+                    1 => screen = Screen::Providers,
+                    2 => screen = Screen::Add,
+                    3 => break DashAction::Sync,
+                    4 => break DashAction::Check,
+                    5 => break DashAction::Doctor,
+                    6 => break DashAction::Install,
+                    7 => break DashAction::Gui,
+                    8 => break DashAction::Monitor,
                     _ => break DashAction::Quit,
                 },
                 _ => {}
             },
             Screen::Providers => match key.code {
+                KeyCode::Char('q') => break DashAction::Quit,
                 KeyCode::Esc => screen = Screen::Main,
                 KeyCode::Char('j') | KeyCode::Down => {
                     if sel_prov + 1 < statuses.len() {
@@ -1331,6 +1584,8 @@ fn tui_run(initial: Screen) -> DashAction {
                 KeyCode::Enter => {
                     if let Some((id, _)) = statuses.get(sel_prov).cloned() {
                         models_cache = fetch_model_details(&id);
+                        // chat models first (TTS/Whisper/etc. sink to the bottom)
+                        models_cache.sort_by_key(|m| m.non_chat);
                         filter.clear();
                         sel_model = 0;
                         screen = Screen::Models(id);
@@ -1346,6 +1601,7 @@ fn tui_run(initial: Screen) -> DashAction {
                     .cloned()
                     .collect();
                 match key.code {
+                    KeyCode::Char('q') => break DashAction::Quit,
                     KeyCode::Esc => screen = Screen::Providers,
                     KeyCode::Char('/') => filtering = true,
                     KeyCode::Char('j') | KeyCode::Down => {
@@ -1380,6 +1636,7 @@ fn tui_run(initial: Screen) -> DashAction {
             Screen::Add => {
                 let ids = known_provider_ids();
                 match key.code {
+                    KeyCode::Char('q') => break DashAction::Quit,
                     KeyCode::Esc => screen = Screen::Main,
                     KeyCode::Char('j') | KeyCode::Down => {
                         if sel_add + 1 < ids.len() {
@@ -1427,10 +1684,14 @@ fn launch_gui() {
 fn cmd_dashboard(initial: Screen) {
     let mut screen = initial;
     loop {
-        match tui_run(screen) {
+        let action = tui_run(screen);
+        let is_gui = matches!(action, DashAction::Gui);
+        match action {
             DashAction::Gui => launch_gui(),
             DashAction::Quit => break,
+            DashAction::EasySetup => cmd_easy_setup(),
             DashAction::Add(id) => cmd_add(&id),
+            DashAction::Sync => cmd_sync(None),
             DashAction::Check => cmd_check(),
             DashAction::Doctor => {
                 let _ = cmd_doctor();
@@ -1438,12 +1699,17 @@ fn cmd_dashboard(initial: Screen) {
             DashAction::Install => cmd_install(),
             DashAction::Monitor => cmd_monitor(30),
         }
+        // let the user actually read the action's output before re-entering the TUI
+        if !is_gui {
+            println!("\nPress Enter to return to the dashboard…");
+            let _ = prompt_read();
+        }
         screen = Screen::Main;
     }
 }
 
 fn known_provider_ids() -> Vec<String> {
-    ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"]
+    ["felo", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -1451,16 +1717,47 @@ fn known_provider_ids() -> Vec<String> {
 
 // ---------- commands ----------
 
+/// Write (or refresh) one provider entry in the OpenCode config.
+/// Existing model entries are preserved (minus the legacy empty
+/// `default` placeholder); `sync_models_for` fills in the real models.
+fn write_provider_entry(id: &str, def: &Def, base: &str) {
+    ensure_opencode_config();
+    let apikey = if def.env.is_empty() {
+        String::new()
+    } else {
+        load_key(def.env).unwrap_or_else(|| format!("{{env:{}}}", def.env))
+    };
+    let args: Vec<&str> = vec![
+        "--arg", "id", id,
+        "--arg", "envv", def.env,
+        "--arg", "pkg", &def.pkg,
+        "--arg", "base", base,
+        "--arg", "apikey", &apikey,
+        r#".providers[$id] = {name: $id, env: (if $envv == "" then [] else [$envv] end), package: $pkg, settings: ({baseURL: $base} + (if $apikey == "" then {} else {apiKey: $apikey} end)), models: (((.providers[$id].models // {}) | if .default == {} then del(.default) else . end))}"#,
+    ];
+    let out = jq(&args);
+    write_opencode_config(&out);
+}
+
+fn provider_key(def: &Def) -> String {
+    if def.env.is_empty() {
+        String::new()
+    } else {
+        load_key(def.env).unwrap_or_default()
+    }
+}
+
 fn cmd_add(id: &str) {
     let def = match provider_def(id) {
         Some(d) => d,
         None => {
             eprintln!("unknown provider: {}", id);
-            eprintln!("known providers: felo chutes google groq openrouter cerebras mistral nvidia sambanova huggingface cloudflare pollinations kdx");
+            eprintln!("known providers: felo google groq openrouter cerebras mistral nvidia sambanova huggingface cloudflare pollinations kdx");
             std::process::exit(1);
         }
     };
     let base = if def.base.is_empty() {
+        print!("base URL for {}: ", id);
         let b = prompt_read();
         if b.is_empty() {
             eprintln!("base URL is required for provider '{}'", id);
@@ -1475,35 +1772,151 @@ fn cmd_add(id: &str) {
         let key = prompt_secret();
         store_key(def.env, &key);
     }
-    ensure_opencode_config();
-    let apikey = if def.env.is_empty() {
-        String::new()
-    } else {
-        load_key(def.env).unwrap_or_else(|| format!("{{env:{}}}", def.env))
-    };
-    let mut args: Vec<&str> = vec![
-        "--arg", "id", id,
-        "--arg", "envv", def.env,
-        "--arg", "pkg", &def.pkg,
-        "--arg", "base", &base,
-        "--arg", "apikey", &apikey,
-    ];
-    args.push(r#".providers[$id] = {name: $id, env: (if $envv == "" then [] else [$envv] end), package: $pkg, settings: ({baseURL: $base} + (if $apikey == "" then {} else {apiKey: $apikey} end)), models: {default: {}}}"#);
-    let out = jq(&args);
-    write_opencode_config(&out);
-    cmd_use(id);
-    println!("added provider '{}'", id);
+    write_provider_entry(id, &def, &base);
+    match sync_models_for(id, &base, &provider_key(&def)) {
+        Ok(n) => println!("added provider '{}' ({} models synced into OpenCode)", id, n),
+        Err(e) => println!("added provider '{}' (warning: {} — run 'kd_ai sync' once it is reachable)", id, e),
+    }
+    ensure_active_model();
 }
 
-/// Add every known provider whose API key is already available.
+/// Providers that demand a prepaid balance before any use are never
+/// used (free providers/models only). Remove any stale entries from the
+/// OpenCode config, clearing the active model if it pointed at one.
+fn purge_paid_providers() {
+    for id in ["chutes"] {
+        if provider_exists(id) {
+            ensure_opencode_config();
+            let args: Vec<&str> = vec![
+                "--arg", "id", id,
+                r#"del(.providers[$id]) | if ((.model // "") | startswith($id + "/")) then .model = "" else . end"#,
+            ];
+            let out = jq(&args);
+            write_opencode_config(&out);
+            println!("removed {} from OpenCode config (requires a positive balance — free providers only)", id);
+        }
+    }
+}
+
+/// Add every known provider whose API key is available, sync its real
+/// models into the OpenCode config, and fix a missing/placeholder active
+/// model. This is the one-command easy setup.
 fn cmd_setup() {
-    let ids = ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"];
+    purge_paid_providers();
+    let ids = ["felo", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"];
+    let mut synced: Vec<(String, usize)> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     for id in ids {
-        if let Some(def) = provider_def(id) {
-            if !def.base.is_empty() && (def.env.is_empty() || load_key(def.env).is_some()) {
-                cmd_add(id);
+        let Some(def) = provider_def(id) else { continue };
+        if def.base.is_empty() {
+            continue; // kdx needs a prompted base URL: kd_ai add kdx
+        }
+        if !def.env.is_empty() && load_key(def.env).is_none() {
+            continue;
+        }
+        write_provider_entry(id, &def, &def.base.clone());
+        match sync_models_for(id, &def.base, &provider_key(&def)) {
+            Ok(n) => {
+                println!("{}: {} models synced", id, n);
+                synced.push((id.to_string(), n));
+            }
+            Err(e) => {
+                println!("{}: warning: {} (kept existing models)", id, e);
+                failed.push(id.to_string());
             }
         }
+    }
+    if synced.is_empty() && failed.is_empty() {
+        println!("no providers set up yet — add keys to {} (see 'kd_ai guide'), then run: kd_ai setup", keys_path().display());
+        return;
+    }
+    ensure_active_model();
+    reload_opencode();
+    let total: usize = synced.iter().map(|(_, n)| n).sum();
+    println!("setup done: {} provider(s), {} models in OpenCode ({} failed to sync)", synced.len(), total, failed.len());
+    println!("active model: {}", active_model_ref());
+    println!("in OpenCode use /models to pick any model — no restart needed");
+}
+
+/// The easy path: bind every free provider whose key is available, sync
+/// all free models into OpenCode, verify, and show the next step.
+fn cmd_easy_setup() {
+    cmd_setup();
+    if !provider_entries().is_empty() {
+        cmd_check();
+    }
+    println!();
+    println!("next: start OpenCode, then press /models to pick a model:");
+    println!("  opencode");
+}
+
+/// Refresh the model lists in the OpenCode config from every configured
+/// provider (or just one: `kd_ai sync <id>`).
+fn cmd_sync(id: Option<&str>) {
+    purge_paid_providers();
+    let entries = provider_entries();
+    let targets: Vec<(String, String, String)> = match id {
+        Some(pid) => entries.into_iter().filter(|(p, _, _)| p == pid).collect(),
+        None => entries,
+    };
+    if targets.is_empty() {
+        match id {
+            Some(pid) => eprintln!("provider '{}' is not configured (run: kd_ai add {})", pid, pid),
+            None => println!("no providers configured (run: kd_ai setup)"),
+        }
+        return;
+    }
+    let mut total = 0usize;
+    for (pid, base, envn) in &targets {
+        if base.is_empty() {
+            println!("{}: no base URL in config, skipping", pid);
+            continue;
+        }
+        let key = if envn.is_empty() {
+            String::new()
+        } else {
+            load_key(envn).unwrap_or_default()
+        };
+        match sync_models_for(pid, base, &key) {
+            Ok(n) => {
+                println!("{}: {} models synced", pid, n);
+                total += n;
+            }
+            Err(e) => println!("{}: warning: {} (kept existing models)", pid, e),
+        }
+    }
+    ensure_active_model();
+    reload_opencode();
+    println!("sync done: {} models total · active model: {}", total, active_model_ref());
+}
+
+/// One-shot status for humans and agents/scripts (`--json` for machines).
+fn cmd_status(json: bool) {
+    let entries = provider_entries();
+    let statuses = collect_statuses();
+    let ok_of = |id: &str| statuses.iter().find(|(p, _)| p == id).map(|(_, ok)| *ok).unwrap_or(false);
+    let active = active_model_ref();
+    if json {
+        let mut provs: Vec<String> = Vec::new();
+        for (pid, base, _) in &entries {
+            provs.push(format!(
+                "{{\"id\":\"{}\",\"ok\":{},\"models_in_config\":{},\"base_url\":\"{}\"}}",
+                json_escape(pid),
+                ok_of(pid),
+                configured_model_keys(pid).len(),
+                json_escape(base)
+            ));
+        }
+        println!("{{\"active_model\":\"{}\",\"providers\":[{}]}}", json_escape(&active), provs.join(","));
+        return;
+    }
+    println!("active model: {}", if active.is_empty() { "(none — run kd_ai easy)" } else { &active });
+    if entries.is_empty() {
+        println!("providers: none configured (run kd_ai easy)");
+        return;
+    }
+    for (pid, _, _) in &entries {
+        println!("{}: {} ({} models in OpenCode config)", pid, if ok_of(pid) { "OK" } else { "FAIL" }, configured_model_keys(pid).len());
     }
 }
 
@@ -1531,36 +1944,68 @@ fn cmd_list() {
     print!("{}", out);
 }
 
-/// Set active model in the OpenCode config. Returns the model ref.
+/// Set active model in the OpenCode config, registering the model in the
+/// provider's `models` map first so OpenCode actually offers it.
+/// Returns the model ref.
 fn set_model(id: &str, mid: &str) -> String {
     ensure_opencode_config();
-    let m = format!("{}/{}", id, mid);
-    let args: Vec<&str> = vec!["--arg", "m", &m, r#".model = $m"#];
+    // `models/<id>` ids (Google) are registered under the bare key and
+    // never get a modelID override (see sync_models_for).
+    let (key, _had_prefix) = strip_models_prefix(mid);
+    let m = format!("{}/{}", id, key);
+    let model_id_arg = "";
+    let args: Vec<&str> = vec![
+        "--arg", "id", id,
+        "--arg", "m", &m,
+        "--arg", "key", key,
+        "--arg", "modelID", model_id_arg,
+        r#".model = $m | .providers[$id].models[$key] = ((.providers[$id].models[$key] // {}) + (if $modelID == "" then {} else {modelID: $modelID} end))"#,
+    ];
     let out = jq(&args);
     write_opencode_config(&out);
     push_recent(&m);
     m
 }
 
-fn cmd_use(id: &str) {
+fn provider_exists(id: &str) -> bool {
     ensure_opencode_config();
     let exists = jq(&["-r", "--arg", "id", id, r#".providers[$id] != null"#]);
-    if !exists.trim().eq("true") {
+    exists.trim() == "true"
+}
+
+/// Set the active model to a good default model of the provider.
+/// Returns false (keeping the current model) when no models can be fetched.
+fn cmd_use(id: &str) -> bool {
+    if !provider_exists(id) {
         eprintln!("unknown provider: {}", id);
-        std::process::exit(1);
+        return false;
     }
-    let mid = first_model_id(id).unwrap_or_else(|| "default".to_string());
-    println!("active model set to {}", set_model(id, &mid));
+    let free_only = free_only_provider(id);
+    let chat: Vec<String> = fetch_model_details(id)
+        .into_iter()
+        .filter(|m| !m.non_chat && (!free_only || is_free_model(&m)))
+        .map(|m| m.id)
+        .collect();
+    match pick_default_model(&chat, free_only) {
+        Some(mid) => {
+            println!("active model set to {}", set_model(id, &mid));
+            reload_opencode();
+            true
+        }
+        None => {
+            eprintln!("could not fetch models for '{}' — check the key with 'kd_ai check', then run 'kd_ai sync'", id);
+            false
+        }
+    }
 }
 
 fn cmd_use_model(id: &str, mid: &str) {
-    ensure_opencode_config();
-    let exists = jq(&["-r", "--arg", "id", id, r#".providers[$id] != null"#]);
-    if !exists.trim().eq("true") {
+    if !provider_exists(id) {
         eprintln!("unknown provider: {}", id);
         std::process::exit(1);
     }
     println!("active model set to {}", set_model(id, mid));
+    reload_opencode();
 }
 
 fn cmd_models(id: Option<&str>) {
@@ -1601,8 +2046,9 @@ fn cmd_monitor(interval: u64) {
             .unwrap_or(false);
         if !cur_ok {
             if let Some((id, true)) = statuses.iter().find(|(_, ok)| *ok) {
-                cmd_use(id);
-                println!("switched active model to {}", id);
+                if cmd_use(id) {
+                    println!("switched active model to {}", id);
+                }
             }
         }
         thread::sleep(Duration::from_secs(interval));
@@ -1667,7 +2113,7 @@ fn cmd_install() {
     for dep in ["jq", "curl", "opencode"] {
         println!("  {}: {}", dep, if which(dep) { "found" } else { "NOT FOUND" });
     }
-    let has_keys = ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare"].iter().any(|id| {
+    let has_keys = ["felo", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare"].iter().any(|id| {
         provider_def(id).map(|d| load_key(d.env).is_some()).unwrap_or(false)
     });
     if has_keys {
@@ -1677,8 +2123,9 @@ fn cmd_install() {
         println!("no known provider keys found in {} yet", keys_path().display());
         println!("add keys there (see keys.env.example), then run: kd_ai setup");
     }
-    println!("note: OpenCode reads keys from its server environment, e.g.:");
-    println!("  set -a; source ~/.kd_ai/keys.env; set +a; opencode");
+    println!("note: provider keys + model lists are written into the OpenCode");
+    println!("config, so just start OpenCode normally. Refresh models anytime:");
+    println!("  kd_ai sync");
 }
 
 /// Diagnose dependencies, key storage, config validity and provider health.
@@ -1704,7 +2151,7 @@ fn cmd_doctor() -> bool {
             check("keys file permissions 600", mode == 0o600, &format!("(mode {:o})", mode));
         }
         let names: Vec<String> = load_keys_file().into_iter().map(|(k, _)| k).collect();
-        for id in ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"] {
+        for id in ["felo", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"] {
             if let Some(def) = provider_def(id) {
                 if def.env.is_empty() {
                     println!("[PASS] key (none needed) ({})", id);
@@ -1721,8 +2168,19 @@ fn cmd_doctor() -> bool {
         c.output().map(|o| o.status.success()).unwrap_or(false)
     };
     check("opencode config valid JSON", cfg_ok, &format!("({})", opencode_config_path().display()));
+    let cur = current_model_name();
+    let active_ok = active_model_valid(&cur);
+    check("active model set", active_ok, &format!("(model: {} — run 'kd_ai sync' if missing or ending in /default)", cur));
     let entries = provider_entries();
     println!("configured providers: {}", if entries.is_empty() { "none (run kd_ai setup)".into() } else { entries.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>().join(", ") });
+    for (pid, _, _) in &entries {
+        let n = configured_model_keys(pid).len();
+        if n == 0 {
+            println!("[WARN] {} has no models in the OpenCode config (run 'kd_ai sync {}')", pid, pid);
+        } else {
+            println!("[PASS] {} models in OpenCode config ({})", pid, n);
+        }
+    }
     if !entries.is_empty() {
         cmd_check();
     }
@@ -1785,9 +2243,12 @@ fn help() {
     println!("kd_ai - manage free AI provider keys and OpenCode bindings");
     println!("commands:");
     println!("  kd_ai             open the dashboard (status, limits, menus)");
-    println!("  kd_ai add [id]   add provider (ids: felo chutes google groq openrouter cerebras mistral nvidia sambanova huggingface cloudflare pollinations kdx)");
-    println!("  kd_ai setup      add all known providers whose keys are available");
+    println!("  kd_ai add [id]   add provider (ids: felo google groq openrouter cerebras mistral nvidia sambanova huggingface cloudflare pollinations kdx)");
+    println!("  kd_ai easy       easy setup: bind free providers + sync models + check");
+    println!("  kd_ai setup      add all known providers, sync their models into OpenCode");
+    println!("  kd_ai sync [id]  refresh model lists in OpenCode from the providers");
     println!("  kd_ai check      test each configured provider");
+    println!("  kd_ai status [--json]  active model + per-provider status (JSON for scripts/agents)");
     println!("  kd_ai list       list configured providers");
     println!("  kd_ai models [id] list models (all providers, or one provider)");
     println!("  kd_ai use [id] [model]  pick provider + model in the dashboard, or set directly");
@@ -1809,7 +2270,13 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        cmd_dashboard(Screen::Main);
+        // first run (nothing configured yet): guide straight to adding
+        let initial = if provider_entries().is_empty() {
+            Screen::Add
+        } else {
+            Screen::Main
+        };
+        cmd_dashboard(initial);
         return;
     }
     match args[1].as_str() {
@@ -1821,6 +2288,7 @@ fn main() {
             cmd_add(&args[2]);
         }
         "check" => cmd_check(),
+        "status" => cmd_status(args.get(2).map(|s| s.as_str()) == Some("--json")),
         "list" => cmd_list(),
         "models" => cmd_models(args.get(2).map(|s| s.as_str())),
         "use" => {
@@ -1833,12 +2301,20 @@ fn main() {
                 let full = args[2..].join("/");
                 match full.split_once('/') {
                     Some((pid, mid)) => cmd_use_model(pid, mid),
-                    None => cmd_use(&full),
+                    None => {
+                        if !cmd_use(&full) {
+                            std::process::exit(1);
+                        }
+                    }
                 }
             } else {
                 match args.get(3) {
                     Some(model) => cmd_use_model(&args[2], model),
-                    None => cmd_use(&args[2]),
+                    None => {
+                        if !cmd_use(&args[2]) {
+                            std::process::exit(1);
+                        }
+                    }
                 }
             }
         }
@@ -1846,7 +2322,8 @@ fn main() {
         "limits" => cmd_limits(args.get(2).map(|s| s.as_str())),
         "keys" => cmd_keys(),
         "guide" => cmd_guide(args.get(2).map(|s| s.as_str())),
-        "setup" => cmd_setup(),
+        "setup" | "easy" => cmd_easy_setup(),
+        "sync" => cmd_sync(args.get(2).map(|s| s.as_str())),
         "install" => cmd_install(),
         "gui" => launch_gui(),
         "update" => cmd_update(),

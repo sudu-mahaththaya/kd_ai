@@ -1,23 +1,29 @@
 #!/usr/bin/env bash
-# kd_ai installer: builds kd_ai and installs it to ~/.local/bin (or $KD_AI_INSTALL_DIR),
-# creates ~/.kd_ai/keys.env if missing, binds providers whose keys exist, and checks them.
+# kd_ai easy installer — builds kd_ai + the kd Free AI GUI, installs both
+# to ~/.local/bin (or $KD_AI_INSTALL_DIR), creates ~/.kd_ai/keys.env if
+# missing, binds free providers whose keys exist, syncs their models into
+# OpenCode, and checks them. One command does everything:
+#   ./install.sh            easy install: CLI + GUI + setup (recommended)
+#   ./install.sh --no-gui   CLI only, no desktop app
+#   ./install.sh --update   git pull + rebuild + reinstall
 set -euo pipefail
 
 cd "$(dirname "$0")"
 INSTALL_DIR="${KD_AI_INSTALL_DIR:-$HOME/.local/bin}"
 DO_CHECK=1
-DO_GUI=0
+DO_GUI=1
 DO_UPDATE=0
 for arg in "$@"; do
   case "$arg" in
     --no-check) DO_CHECK=0 ;;
     --gui) DO_GUI=1 ;;
+    --no-gui) DO_GUI=0 ;;
     --update) DO_UPDATE=1 ;;
     --uninstall)
       rm -f "$INSTALL_DIR/kd_ai" "$INSTALL_DIR/kd_free_ai"
       echo "removed $INSTALL_DIR/kd_ai (keys in ~/.kd_ai/keys.env kept)"
       exit 0 ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -30,12 +36,21 @@ if [ "$DO_UPDATE" = 1 ] && command -v git >/dev/null 2>&1 && git -C . rev-parse 
   echo "updating from git..."
   git pull --ff-only || exit 1
 fi
-# rebuild the GUI too when updating if it was previously installed
-if [ "$DO_UPDATE" = 1 ] && [ -x "$INSTALL_DIR/kd_free_ai" ]; then DO_GUI=1; fi
-
 for dep in cargo jq curl; do
-  command -v "$dep" >/dev/null 2>&1 || { echo "error: '$dep' not found in PATH" >&2; exit 1; }
+  if ! command -v "$dep" >/dev/null 2>&1; then
+    echo "error: '$dep' not found in PATH" >&2
+    case "$dep" in
+      cargo) echo "  install Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2 ;;
+      jq) echo "  install jq:   sudo pacman -S jq   |   sudo apt install jq   |   brew install jq" >&2 ;;
+      curl) echo "  install curl: sudo pacman -S curl |   sudo apt install curl |   brew install curl" >&2 ;;
+    esac
+    exit 1
+  fi
 done
+if ! command -v opencode >/dev/null 2>&1; then
+  echo "warning: 'opencode' not found in PATH — install it from https://opencode.ai"
+  echo "         (kd_ai setup still writes the OpenCode config; models appear once opencode exists)"
+fi
 
 if [ -x target/release/kd_ai ] && [ ! -f Cargo.toml ]; then
   BIN=target/release/kd_ai
@@ -72,7 +87,10 @@ if grep -qE '^[A-Z_]+=..+' "$HOME/.kd_ai/keys.env" 2>/dev/null; then
     kd_ai check || echo "warning: some providers failed — run 'kd_ai doctor' for details"
   fi
 else
-  echo "no API keys yet: edit ~/.kd_ai/keys.env, then run: kd_ai setup"
+  echo "no API keys yet — easy start:"
+  echo "  1. kd_ai guide            # free signup links + steps per provider"
+  echo "  2. paste keys into ~/.kd_ai/keys.env   (or open the GUI: kd_ai gui)"
+  echo "  3. kd_ai easy             # binds providers + syncs models into OpenCode"
 fi
 
 if [ "$DO_GUI" = 1 ]; then
@@ -97,12 +115,9 @@ if [ "$DO_GUI" = 1 ]; then
 fi
 
 echo
-echo "done. usage:"
-echo "  kd_ai            # menu"
-echo "  kd_ai use        # pick provider/model (arrow keys)"
-echo "  kd_ai doctor     # diagnose"
-echo "  kd_ai gui        # kd Free AI desktop app (with --gui)"
-echo "  kd_ai update     # git pull + rebuild + reinstall"
-echo "  kd_ai version    # versions"
-echo "note: start OpenCode with keys in its environment:"
-echo "  set -a; source ~/.kd_ai/keys.env; set +a; opencode"
+echo "✓ all done — you're ready:"
+echo "  kd_ai            # dashboard menu (easy setup / pick model / add provider)"
+echo "  kd_ai easy       # re-run easy setup anytime (bind + sync models + check)"
+echo "  kd_ai gui        # desktop app (or launch 'kd Free AI' from the app menu)"
+echo "  opencode         # start OpenCode, press /models, pick any free model"
+echo "  kd_ai doctor     # if anything looks off, this tells you exactly what"

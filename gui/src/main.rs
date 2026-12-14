@@ -26,9 +26,8 @@ struct Def {
 }
 
 const DEFS: &[Def] = &[
-    Def { id: "felo", name: "Felo", base: "https://openapi.felo.ai", pkg: "@opencode/ai/providers/anthropic-compatible", env: "FELOTOKEN", signup: "https://openapi.felo.ai", steps: "Sign in, open API settings, create a key. Put it in FELOTOKEN." },
-    Def { id: "chutes", name: "Chutes.ai", base: "https://llm.chutes.ai/v1", pkg: "@opencode/ai/providers/openai-compatible", env: "CHUTES_API_KEY", signup: "https://chutes.ai/account/access/", steps: "Sign up, open Access, create an API key (CHUTES_API_KEY)." },
-    Def { id: "google", name: "Google AI Studio", base: "https://generativelanguage.googleapis.com/v1beta/openai", pkg: "@opencode/ai/providers/openai-compatible", env: "GOOGLE_API_KEY", signup: "https://aistudio.google.com/app/apikey", steps: "AI Studio: Create API key (GOOGLE_API_KEY). Free tier, no card." },
+    Def { id: "felo", name: "Felo", base: "https://openapi.felo.ai/api/v1", pkg: "@opencode/ai/providers/openai-compatible", env: "FELOTOKEN", signup: "https://openapi.felo.ai", steps: "Sign in, open API settings, create a key. Put it in FELOTOKEN." },
+    Def { id: "google", name: "Google AI Studio", base: "https://generativelanguage.googleapis.com/v1beta", pkg: "@opencode/ai/providers/google", env: "GOOGLE_API_KEY", signup: "https://aistudio.google.com/app/apikey", steps: "AI Studio: Create API key (GOOGLE_API_KEY). Free tier, no card." },
     Def { id: "groq", name: "Groq", base: "https://api.groq.com/openai/v1", pkg: "@opencode/ai/providers/openai-compatible", env: "GROQ_API_KEY", signup: "https://console.groq.com/keys", steps: "Groq Console: API Keys, create key (GROQ_API_KEY). Free tier, no card." },
     Def { id: "openrouter", name: "OpenRouter", base: "https://openrouter.ai/api/v1", pkg: "@opencode/ai/providers/openrouter", env: "OPENROUTER_API_KEY", signup: "https://openrouter.ai/settings/keys", steps: "Sign up (:free models need no card), create key (OPENROUTER_API_KEY)." },
     Def { id: "cerebras", name: "Cerebras", base: "https://api.cerebras.ai/v1", pkg: "@opencode/ai/providers/openai-compatible", env: "CEREBRAS_API_KEY", signup: "https://cloud.cerebras.ai", steps: "Sign up, API Keys, create key (CEREBRAS_API_KEY). Fast free inference." },
@@ -51,21 +50,44 @@ struct ModelInfo {
     price_in: String,
     price_out: String,
     owned_by: String,
+    /// True when the model clearly is not a chat model (TTS/embedding/...).
+    non_chat: bool,
+}
+
+/// Providers where only completely-free models may be installed
+/// (paid models are never synced into OpenCode).
+fn free_only_provider(id: &str) -> bool {
+    matches!(id, "openrouter" | "felo")
+}
+
+/// Completely free: `:free` id suffix or zero reported input+output price.
+fn is_free_model(m: &ModelInfo) -> bool {
+    if m.id.ends_with(":free") {
+        return true;
+    }
+    let zero = |s: &str| !s.is_empty() && s.parse::<f64>().map(|v| v == 0.0).unwrap_or(false);
+    zero(&m.price_in) && zero(&m.price_out)
+}
+
+/// Ids that are never chat-completion models, whatever the API claims.
+fn is_nonchat_id(id: &str) -> bool {
+    let bad = ["whisper", "tts", "embed", "audio", "speech", "guard", "rerank", "transcription", "moderation", "image", "orpheus"];
+    let l = id.to_lowercase();
+    bad.iter().any(|b| l.contains(b))
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tab {
     Home,
-    Search,
     Models,
     Keys,
-    Guide,
 }
 
 enum Msg {
     ProviderData(String, bool, Vec<ModelInfo>, u64),
     Usage(Option<(String, Option<f64>)>),
     UpdateDone(bool, String),
+    EasySetupDone(bool, String),
     LiveLimits(String, Vec<(String, String)>),
 }
 
@@ -224,8 +246,30 @@ fn current_model() -> String {
     "none".to_string()
 }
 
+/// One `providers.<id>.models` entry for a fetched model. Google-style
+/// `models/<id>` ids become bare keys. No `modelID` override is written
+/// (OpenCode's native Google package would double-prefix the path).
+fn oc_model_entry(m: &ModelInfo) -> (String, serde_json::Value) {
+    let key = m.id.strip_prefix("models/").unwrap_or(&m.id).to_string();
+    let mut entry = serde_json::Map::new();
+    let mut limit = serde_json::Map::new();
+    if let Some(c) = m.context {
+        limit.insert("context".to_string(), serde_json::json!(c));
+    }
+    if let Some(o) = m.max_out {
+        limit.insert("output".to_string(), serde_json::json!(o));
+    }
+    if !limit.is_empty() {
+        entry.insert("limit".to_string(), serde_json::Value::Object(limit));
+    }
+    (key, serde_json::Value::Object(entry))
+}
+
 /// Install a model into the OpenCode config (same format as the kd_ai CLI).
-fn install_to_opencode(def: &Def, model_id: &str) -> Result<String, String> {
+/// Every loaded chat model of the provider is written into the provider's
+/// `models` map (not just the chosen one), so OpenCode's `/models` picker
+/// shows them all; the chosen model always has an entry.
+fn install_to_opencode(def: &Def, model_id: &str, all_models: &[ModelInfo]) -> Result<String, String> {
     // read the richest existing config (prefer one that already has providers)
     let mut cfg: Option<serde_json::Value> = None;
     for cand in opencode_cfg_paths() {
@@ -257,18 +301,70 @@ fn install_to_opencode(def: &Def, model_id: &str) -> Result<String, String> {
             .unwrap_or_else(|| format!("{{env:{}}}", def.env));
         settings["apiKey"] = serde_json::Value::String(apikey);
     }
+    // models map: keep existing custom entries (dropping the legacy empty
+    // `default` placeholder), then merge every loaded chat model.
+    let existing_models = providers
+        .as_object()
+        .and_then(|p| p.get(def.id))
+        .and_then(|e| e.get("models"))
+        .and_then(|m| m.as_object().cloned())
+        .unwrap_or_default();
+    let free_only_early = free_only_provider(def.id);
+    let mut models_obj = serde_json::Map::new();
+    for (k, mut v) in existing_models {
+        let is_placeholder = k == "default" && v.as_object().map(|o| o.is_empty()).unwrap_or(false);
+        // free-only providers: drop previously synced plain entries for
+        // paid models (keep hand-customized entries with modelID etc.)
+        let plain_paid = free_only_early
+            && !k.ends_with(":free")
+            && v.as_object()
+                .map(|o| o.keys().all(|x| x == "limit"))
+                .unwrap_or(false);
+        if plain_paid {
+            continue;
+        }
+        // drop stale modelID=models/... overrides written by older kd_ai
+        if let Some(obj) = v.as_object_mut() {
+            let bad = obj
+                .get("modelID")
+                .and_then(|x| x.as_str())
+                .map(|s| s.starts_with("models/"))
+                .unwrap_or(false);
+            if bad {
+                obj.remove("modelID");
+            }
+        }
+        if !is_placeholder {
+            models_obj.insert(k, v);
+        }
+    }
+    let free_only = free_only_provider(def.id);
+    for m in all_models.iter() {
+        let (k, v) = oc_model_entry(m);
+        let enabled = !m.non_chat && (!free_only || is_free_model(m));
+        if !enabled && m.id != model_id {
+            // hide paid/non-chat catalog models from OpenCode's picker
+            models_obj.insert(k, serde_json::json!({ "disabled": true }));
+        } else {
+            models_obj.insert(k, v);
+        }
+    }
+    // the chosen model must always be present, even if not loaded above
+    let chosen = ModelInfo { id: model_id.to_string(), ..ModelInfo::default() };
+    let (chosen_key, chosen_entry) = oc_model_entry(&chosen);
+    models_obj.entry(chosen_key.clone()).or_insert(chosen_entry);
     let entry = serde_json::json!({
         "name": def.id,
         "env": if def.env.is_empty() { serde_json::json!([]) } else { serde_json::json!([def.env]) },
         "package": def.pkg,
         "settings": settings,
-        "models": { "default": {} }
+        "models": serde_json::Value::Object(models_obj)
     });
     providers
         .as_object_mut()
         .ok_or("providers is not an object")?
         .insert(def.id.to_string(), entry);
-    let model_ref = format!("{}/{}", def.id, model_id);
+    let model_ref = format!("{}/{}", def.id, chosen_key);
     obj.insert("model".to_string(), serde_json::Value::String(model_ref.clone()));
     let pretty = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     let text = pretty + "\n";
@@ -292,7 +388,12 @@ fn curl_get(url: &str, key: &str) -> Option<String> {
     let mut cmd = Command::new("curl");
     cmd.arg("-s").arg("-m").arg("20").arg("-w").arg("\n%{http_code}");
     if !key.is_empty() {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", key));
+        // Gemini's native API wants x-goog-api-key, not a Bearer token
+        if url.contains("generativelanguage.googleapis.com") {
+            cmd.arg("-H").arg(format!("x-goog-api-key: {}", key));
+        } else {
+            cmd.arg("-H").arg(format!("Authorization: Bearer {}", key));
+        }
     }
     cmd.arg(url);
     let out = cmd.output().ok()?;
@@ -337,6 +438,16 @@ fn parse_models(text: &str) -> (bool, Vec<ModelInfo>) {
                             _ => String::new(),
                         }
                     };
+                    let modalities: Vec<String> = m
+                        .get("output_modalities")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                        .unwrap_or_default();
+                    // Felo-style model_kind ("chat" vs "audio_speech"/...)
+                    let kind = m.get("model_kind").and_then(|x| x.as_str()).unwrap_or("");
+                    let non_chat = is_nonchat_id(&id)
+                        || (!kind.is_empty() && kind != "chat")
+                        || (!modalities.is_empty() && !modalities.iter().any(|x| x == "text"));
                     models.push(ModelInfo {
                         id,
                         context: num(&["context_length", "context_window", "max_model_len"]),
@@ -350,6 +461,31 @@ fn parse_models(text: &str) -> (bool, Vec<ModelInfo>) {
                             if p.is_empty() { price(&["price", "output", "usd"]) } else { p }
                         },
                         owned_by: m.get("owned_by").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        non_chat,
+                    });
+                }
+            } else if let Some(arr) = v.get("models").and_then(|d| d.as_array()) {
+                // Gemini native shape: {models: [{name: "models/...", ...}]}
+                for m in arr {
+                    let id = m.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let methods: Vec<String> = m
+                        .get("supportedGenerationMethods")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                        .unwrap_or_default();
+                    let non_chat = is_nonchat_id(&id)
+                        || (!methods.is_empty() && !methods.iter().any(|x| x == "generateContent"));
+                    models.push(ModelInfo {
+                        id,
+                        context: m.get("inputTokenLimit").and_then(|x| x.as_u64()),
+                        max_out: m.get("outputTokenLimit").and_then(|x| x.as_u64()),
+                        price_in: String::new(),
+                        price_out: String::new(),
+                        owned_by: String::new(),
+                        non_chat,
                     });
                 }
             }
@@ -384,7 +520,7 @@ fn fetch_openrouter_usage(key: &str) -> Option<(String, Option<f64>)> {
         let frac = (usage / cap).clamp(0.0, 1.0);
         Some((format!("${:.4} / ${:.2}{}", usage, cap, if free { " (free tier)" } else { "" }), Some(frac)))
     } else if free {
-        Some((format!("${:.4} used • free tier • no spending limit", usage), None))
+        Some((format!("${:.4} used · free tier", usage), None))
     } else {
         Some((format!("${:.4} used", usage), None))
     }
@@ -548,6 +684,22 @@ fn pill_primary(ui: &mut Ui, text: impl Into<String>) -> bool {
     .clicked()
 }
 
+/// Big tappable provider selector chip (Models page).
+fn provider_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let txt = RichText::new(label)
+        .size(13.0)
+        .strong()
+        .color(if selected { C_ON_PRIMARY } else { C_TEXT });
+    ui.add(
+        egui::Button::new(txt)
+            .fill(if selected { C_PRIMARY } else { Color32::from_rgba_premultiplied(37, 43, 46, 220) })
+            .stroke(Stroke::new(1.0_f32, C_OUTLINE_VAR))
+            .corner_radius(CornerRadius::same(20))
+            .min_size(Vec2::new(0.0, 40.0)),
+    )
+    .clicked()
+}
+
 fn pill_secondary(ui: &mut Ui, text: impl Into<String>) -> bool {
     ui.add(
         egui::Button::new(RichText::new(text).color(C_TEXT))
@@ -602,27 +754,10 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-fn telemetry_card_inner(ui: &mut Ui, card: &(String, String, Color32, String, String, Option<f64>)) {
-    let (label, right, rc, big, sub, frac) = card;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label.as_str()).size(11.0).strong().color(C_MUTED));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(mono(right.clone(), 11.0, *rc));
-        });
-    });
-    ui.label(head(big.clone(), 24.0, C_TEXT));
-    if let Some(fr) = frac {
-        usage_bar(ui, *fr, ui.available_width() * 0.92, C_PRIMARY);
-    }
-    ui.label(RichText::new(sub.as_str()).size(12.0).color(C_MUTED));
-}
-
-/// Static free-tier rate limits (rpm, rpd, summary) per provider.
 fn rate_for(id: &str) -> (Option<u32>, Option<u32>, &'static str) {
     match id {
         "openrouter" => (Some(20), Some(200), "20 RPM · 200 RPD"),
         "google" => (Some(15), Some(1500), "15 RPM · 1,500 RPD"),
-        "chutes" => (Some(30), Some(500), "30 RPM · 500 RPD"),
         "groq" => (Some(30), Some(14400), "30 RPM · 14,400 RPD"),
         "cerebras" => (Some(30), None, "30 RPM · 1M TPD"),
         "mistral" => (Some(60), None, "1 RPS · 1B TPM/mo"),
@@ -755,13 +890,14 @@ fn limit_row(ui: &mut Ui, label: &str, value: String, frac: Option<f64>, color: 
 fn usage_bar(ui: &mut Ui, frac: f64, width: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 10.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(5), Color32::from_rgba_premultiplied(10, 15, 18, 230));
+    p.rect_filled(rect, CornerRadius::same(5), Color32::from_rgb(0x2E, 0x3A, 0x42));
     let color = if frac > 0.9 { C_RED } else if frac > 0.7 && color == C_PRIMARY { C_AMBER } else { color };
     let filled = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * (frac as f32).clamp(0.0, 1.0), rect.height()));
     if filled.width() > 2.0 {
         p.rect_filled(filled, CornerRadius::same(5), color);
     }
 }
+
 
 fn fmt_num(n: u64) -> String {
     let s = n.to_string();
@@ -803,8 +939,12 @@ struct KdApp {
     started: bool,
     show_key: bool,
     copied_at: Option<std::time::Instant>,
-    setup_dismissed: bool,
     test_pending: Option<String>,
+    easy_running: bool,
+    easy_summary: Option<String>,
+    all_providers: bool,
+    selected_provider: Option<String>,
+    key_expanded: bool,
     fonts_set: bool,
     usage_local: LocalUsage,
     recents: Vec<String>,
@@ -831,8 +971,12 @@ impl Default for KdApp {
             started: false,
             show_key: false,
             copied_at: None,
-            setup_dismissed: false,
             test_pending: None,
+            easy_running: false,
+            easy_summary: None,
+            all_providers: false,
+            selected_provider: None,
+            key_expanded: false,
             fonts_set: false,
             usage_local: load_usage(),
             recents: load_recents(),
@@ -852,18 +996,94 @@ impl KdApp {
         self.states.get(id)
     }
 
+    /// Provider of the currently selected model (falls back to the
+    /// Models-page provider). Lets global-search selections install
+    /// against the right provider.
+    fn selected_def(&self) -> &'static Def {
+        self.selected_provider
+            .as_ref()
+            .and_then(|pid| DEFS.iter().find(|d| d.id == pid.as_str()))
+            .unwrap_or_else(|| self.def())
+    }
+
     fn do_install(&mut self) {
-        let def = self.def();
+        let def = self.selected_def();
         let Some(model) = self.selected_model.clone() else { return };
-        match install_to_opencode(def, &model) {
+        let all_models = self.state(def.id).map(|s| s.models.clone()).unwrap_or_default();
+        match install_to_opencode(def, &model, &all_models) {
             Ok(mref) => {
                 push_recent(&mref);
                 self.recents = load_recents();
                 self.current_model = mref.clone();
-                self.message = Some((format!("Installed to OpenCode: {}", mref), true));
+                self.message = Some((format!("Installed to OpenCode: {} — press /models in OpenCode", mref), true));
             }
             Err(e) => self.message = Some((format!("Install failed: {}", e), false)),
         }
+    }
+
+    /// One-click easy setup: run the kd_ai CLI's `setup` (binds every free
+    /// provider with a stored key and syncs all free models into OpenCode).
+    fn start_easy_setup(&mut self) {
+        if self.easy_running {
+            return;
+        }
+        self.easy_running = true;
+        self.easy_summary = None;
+        self.message = Some(("Easy setup running — binding free providers & syncing models into OpenCode…".to_string(), true));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("kd_ai"));
+                }
+            }
+            candidates.push(PathBuf::from(home()).join(".local").join("bin").join("kd_ai"));
+            candidates.push(PathBuf::from("kd_ai"));
+            for cand in &candidates {
+                let located = if cand.components().count() > 1 {
+                    cand.exists()
+                } else {
+                    std::env::var("PATH")
+                        .map(|p| p.split(':').any(|d| PathBuf::from(d).join("kd_ai").exists()))
+                        .unwrap_or(false)
+                };
+                if !located {
+                    continue;
+                }
+                match Command::new(cand).arg("setup").output() {
+                    Ok(out) => {
+                        let text = String::from_utf8_lossy(&out.stdout).to_string();
+                        // plain-language summary of what setup actually did
+                        let done_line = text
+                            .lines()
+                            .find(|l| l.contains("setup done"))
+                            .map(|l| l.trim().to_string())
+                            .unwrap_or_else(|| "providers synced".to_string());
+                        let active_line = text
+                            .lines()
+                            .find(|l| l.contains("active model:"))
+                            .map(|l| l.trim().to_string())
+                            .unwrap_or_default();
+                        let tail = if active_line.is_empty() {
+                            done_line
+                        } else {
+                            format!("{} · {}", done_line, active_line)
+                        };
+                        let _ = tx.send(Msg::EasySetupDone(out.status.success(), tail));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::EasySetupDone(false, e.to_string()));
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(Msg::EasySetupDone(
+                false,
+                "kd_ai CLI not found next to this app — run ./install.sh once, then try again".to_string(),
+            ));
+        });
     }
 
     fn save_key(&mut self) {
@@ -884,7 +1104,7 @@ impl KdApp {
         }
         save_keys(&self.keys);
         self.key_input.clear();
-        self.message = Some((format!("Saved {} to ~/.kd_ai/keys.env", def.env), true));
+        self.message = Some((format!("Saved {} ✓ — click Easy setup on Home to bind it to OpenCode", def.env), true));
         self.refresh();
     }
 
@@ -929,7 +1149,7 @@ impl KdApp {
     }
 
     fn start_live_limits(&mut self) {
-        let def = self.def();
+        let def = self.selected_def();
         let model = self
             .selected_model
             .clone()
@@ -939,7 +1159,7 @@ impl KdApp {
             return;
         };
         if def.base.is_empty() {
-            self.message = Some(("This provider has no base URL yet (see Guide).".to_string(), false));
+            self.message = Some(("This provider has no base URL yet (set one in API Keys).".to_string(), false));
             return;
         }
         let key = if def.env.is_empty() {
@@ -1027,12 +1247,45 @@ impl eframe::App for KdApp {
                         ok,
                     ));
                 }
+                Msg::EasySetupDone(ok, tail) => {
+                    self.easy_running = false;
+                    if ok {
+                        self.easy_summary = Some(tail.clone());
+                    }
+                    self.current_model = current_model();
+                    self.message = Some((
+                        if ok {
+                            format!("Easy setup done ✓ {} — open OpenCode and press /models", tail)
+                        } else {
+                            format!("Easy setup failed: {}", tail)
+                        },
+                        ok,
+                    ));
+                    self.refresh();
+                }
             }
         }
         if !self.started {
             self.started = true;
         }
+        // keyboard shortcuts: Ctrl/Cmd+1..3 switch tabs (accessibility)
+        let (t1, t2, t3) = ctx.input(|i| {
+            let m = i.modifiers.ctrl || i.modifiers.command;
+            (
+                m && i.key_pressed(egui::Key::Num1),
+                m && i.key_pressed(egui::Key::Num2),
+                m && i.key_pressed(egui::Key::Num3),
+            )
+        });
+        if t1 {
+            self.tab = Tab::Home;
+        } else if t2 {
+            self.tab = Tab::Models;
+        } else if t3 {
+            self.tab = Tab::Keys;
+        }
         draw_background(ctx);
+        let screen_w = ctx.input(|i| i.screen_rect.width());
 
         // ---- top bar (Frosted Glacier) ----
         egui::TopBottomPanel::top("top")
@@ -1054,13 +1307,19 @@ impl eframe::App for KdApp {
                         .inner_margin(Margin::symmetric(4, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let items = [
-                                    ("Home", Tab::Home),
-                                    ("Providers & Models", Tab::Models),
-                                    ("Search", Tab::Search),
-                                    ("Add API Key", Tab::Keys),
-                                    ("Guide", Tab::Guide),
-                                ];
+                                let items = if screen_w < 640.0 {
+                                    [
+                                        ("Home", Tab::Home),
+                                        ("Models", Tab::Models),
+                                        ("Keys", Tab::Keys),
+                                    ]
+                                } else {
+                                    [
+                                        ("Home", Tab::Home),
+                                        ("Models", Tab::Models),
+                                        ("API Keys", Tab::Keys),
+                                    ]
+                                };
                                 for (label, tab) in items {
                                     let active = *current == tab;
                                     let txt = RichText::new(label).size(13.0)
@@ -1087,12 +1346,17 @@ impl eframe::App for KdApp {
                         if pill_secondary(ui, "Update") {
                             update = true;
                         }
-                        let chip = egui::Button::new(mono(format!("path: {}", current), 12.0, C_PRIMARY))
-                            .fill(Color32::from_rgba_premultiplied(27, 32, 36, 180))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 140)))
-                            .corner_radius(CornerRadius::same(255));
-                        if ui.add(chip).clicked() {
-                            copied = true;
+                        // phone widths: hide the model chip (it crowds out
+                        // the title; the active model is on the Home hero)
+                        if screen_w >= 640.0 {
+                            let chip_text = if avail < 900.0 { current.to_string() } else { format!("path: {}", current) };
+                            let chip = egui::Button::new(mono(chip_text, 12.0, C_PRIMARY))
+                                .fill(Color32::from_rgba_premultiplied(27, 32, 36, 180))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 140)))
+                                .corner_radius(CornerRadius::same(255));
+                            if ui.add(chip).clicked() {
+                                copied = true;
+                            }
                         }
                     });
                     (refresh, copied, update)
@@ -1154,117 +1418,11 @@ impl eframe::App for KdApp {
                 }
             });
 
-        // ---- sidebar ----
-        egui::SidePanel::left("providers")
-            .default_width(272.0)
-            .resizable(true)
-            .width_range(200.0..=400.0)
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_rgba_premultiplied(23, 28, 32, 195))
-                    .corner_radius(CornerRadius::same(20))
-                    .inner_margin(Margin::same(10))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 160))),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("PROVIDERS").size(11.0).strong().color(C_OUTLINE));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let total: usize = DEFS
-                            .iter()
-                            .map(|d| self.state(d.id).map(|s| s.models.len()).unwrap_or(0))
-                            .sum();
-                        ui.label(mono(format!("{} models", total), 11.0, C_MUTED));
-                    });
-                });
-                ui.add_space(8.0);
-                ScrollArea::vertical().show(ui, |ui| {
-                    struct Row {
-                        idx: usize,
-                        name: String,
-                        sub: String,
-                        sub_color: Color32,
-                        right: String,
-                        right_color: Color32,
-                    }
-                    let mut rows: Vec<Row> = Vec::new();
-                    for (i, def) in DEFS.iter().enumerate() {
-                        let st = self.state(def.id);
-                        let status = st.and_then(|s| s.status);
-                        let has_key = def.env.is_empty() || key_for(&self.keys, def.env).is_some();
-                        let (right, right_color) = match status {
-                            Some(true) => ("OK".to_string(), C_GREEN),
-                            Some(false) => ("FAIL".to_string(), C_RED),
-                            None => {
-                                if has_key {
-                                    ("…".to_string(), C_WARN)
-                                } else {
-                                    ("no key".to_string(), C_OUTLINE)
-                                }
-                            }
-                        };
-                        let mc = st.map(|s| s.models.len()).unwrap_or(0);
-                        let (sub, sub_color) = if def.id == "openrouter" {
-                            match &self.or_usage {
-                                Some((line, _)) => (line.clone(), C_AMBER),
-                                None => (format!("{} models", mc), C_MUTED),
-                            }
-                        } else if status == Some(true) {
-                            (format!("OK · {} models", mc), C_MUTED)
-                        } else if status == Some(false) {
-                            ("unreachable".to_string(), C_MUTED)
-                        } else if has_key {
-                            ("loading…".to_string(), C_MUTED)
-                        } else {
-                            ("no key".to_string(), C_MUTED)
-                        };
-                        rows.push(Row {
-                            idx: i,
-                            name: def.name.to_string(),
-                            sub,
-                            sub_color,
-                            right,
-                            right_color,
-                        });
-                    }
-                    for row in rows {
-                        let selected = row.idx == self.selected;
-                        let fill = if selected {
-                            Color32::from_rgb(0x25, 0x2B, 0x2E)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let stroke_c = if selected { C_PRIMARY } else { Color32::TRANSPARENT };
-                        Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0_f32, stroke_c))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 7))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let t = RichText::new(row.name.clone()).size(13.0).strong().color(C_TEXT);
-                                    if ui.selectable_label(false, t).clicked() {
-                                        self.selected = row.idx;
-                                        self.selected_model = None;
-                                        self.key_input.clear();
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(mono(row.right.clone(), 11.0, row.right_color));
-                                    });
-                                });
-                                ui.add(egui::Label::new(RichText::new(row.sub.clone()).size(12.0).color(row.sub_color)).truncate());
-                            });
-                        ui.add_space(4.0);
-                    }
-                });
-            });
-
         // ---- center ----
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_premultiplied(23, 28, 32, 185))
+                    .fill(Color32::from_rgb(0x15, 0x1C, 0x21))
                     .corner_radius(CornerRadius::same(20))
                     .inner_margin(Margin::same(14))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 160))),
@@ -1277,10 +1435,8 @@ impl eframe::App for KdApp {
 
                 match self.tab.clone() {
                     Tab::Home => self.ui_home(ui),
-                    Tab::Search => self.ui_search(ui),
                     Tab::Models => self.ui_models(ui),
                     Tab::Keys => self.ui_keys(ui),
-                    Tab::Guide => self.ui_guide(ui),
                 }
             });
 
@@ -1290,11 +1446,11 @@ impl eframe::App for KdApp {
 
 impl KdApp {
     fn ui_home(&mut self, ui: &mut Ui) {
-        // snapshot everything needed (avoid borrowing self inside closures)
-        let healthy_defs: Vec<&'static Def> = DEFS
+        // ---- state for the guided steps ----
+        let healthy_count = DEFS
             .iter()
             .filter(|d| matches!(self.state(d.id).and_then(|s| s.status), Some(true)))
-            .collect();
+            .count();
         let total_models: usize = DEFS
             .iter()
             .map(|d| self.state(d.id).map(|s| s.models.len()).unwrap_or(0))
@@ -1304,113 +1460,147 @@ impl KdApp {
             Some((p, m)) => (p.to_string(), m.to_string()),
             None => (String::new(), cur.clone()),
         };
-        let cur_def = DEFS.iter().find(|d| d.id == cur_provider);
-        let cur_ctx = cur_def
+        let cur_ctx = DEFS
+            .iter()
+            .find(|d| d.id == cur_provider)
             .and_then(|d| self.state(d.id))
-            .and_then(|s| s.models.iter().find(|m| m.id == cur_model_id))
+            .and_then(|st| st.models.iter().find(|m| m.id == cur_model_id))
             .and_then(|m| m.context);
-        let cur_online = cur_def
-            .and_then(|d| self.state(d.id))
-            .and_then(|s| s.status)
-            .unwrap_or(false);
-        let usage_line = self.or_usage.as_ref().map(|(l, _)| l.clone());
-        let usage_frac = self.or_usage.as_ref().and_then(|(_, f)| *f);
-        let usage_amt = usage_line
-            .as_ref()
-            .map(|l| {
-                let s = l.split(" used").next().unwrap_or(l);
-                s.split(" / ").next().unwrap_or(s).trim().to_string()
-            })
-            .unwrap_or_default();
+        let has_keys = !self.keys.is_empty();
+        let n_keys = self.keys.len();
+        let configured_ok = cur.contains('/') && !cur.ends_with("/default") && cur != "none";
         let loaded_ids: Vec<&'static Def> = DEFS
             .iter()
             .filter(|d| self.state(d.id).map(|s| s.status.is_some()).unwrap_or(false))
             .collect();
-        let cur_provider_name = cur_def.map(|d| d.name).unwrap_or("—").to_string();
+        let usage_amt = self
+            .or_usage
+            .as_ref()
+            .map(|(l, _)| l.split(" used").next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        let easy_summary = self.easy_summary.clone();
+        let easy_running = self.easy_running;
 
-        ScrollArea::vertical().show(ui, |ui| {
-            // first-time setup banner
-            if self.keys.is_empty() && !self.setup_dismissed {
-                glass_card(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(head("Welcome to kd Free AI", 20.0, C_TEXT));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
-                                self.setup_dismissed = true;
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    for line in [
-                        "✓  Free provider registry loaded — 13 providers, no credit card needed",
-                        "✓  Keys are stored locally in ~/.kd_ai/keys.env (mode 600)",
-                        "✓  Install any model to OpenCode in one click",
-                    ] {
-                        ui.label(RichText::new(line).color(C_GREEN));
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if pill_primary(ui, "Add a free API key") {
-                            self.tab = Tab::Keys;
+        ScrollArea::vertical().id_salt("home_page").show(ui, |ui| {
+            ui.label(head("Free AI models for OpenCode", 22.0, C_TEXT));
+            ui.label(
+                RichText::new("Three steps: add a free key → Easy setup → pick a model. No credit card, nothing to pay for.")
+                    .size(13.0)
+                    .color(C_MUTED),
+            );
+            ui.add_space(14.0);
+
+            // active model strip
+            glass_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("ACTIVE MODEL IN OPENCODE").size(11.0).strong().color(C_PRIMARY));
+                        if configured_ok {
+                            ui.label(head(pretty_model_name(&cur_model_id), 17.0, C_TEXT));
+                            let sub = format!(
+                                "{}{}",
+                                cur,
+                                cur_ctx.map(|c| format!(" · {} tok", fmt_num(c))).unwrap_or_default()
+                            );
+                            ui.add(egui::Label::new(mono(sub, 12.0, C_MUTED)).truncate());
+                        } else {
+                            ui.label(head("Not set yet", 17.0, C_TEXT));
+                            ui.label(
+                                RichText::new("Finish step 2 (Easy setup) and a free model becomes active automatically.")
+                                    .size(12.0)
+                                    .color(C_MUTED),
+                            );
                         }
-                        if pill_secondary(ui, "Read the guide") {
-                            self.tab = Tab::Guide;
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if configured_ok && pill_secondary(ui, "Copy model ID") {
+                            ui.ctx().copy_text(cur.clone());
+                            self.message = Some((format!("Copied {}", cur), true));
                         }
                     });
                 });
-                ui.add_space(16.0);
-            }
+            });
+            ui.add_space(14.0);
 
-            // hero: active opencode model
-            glass_card_pad(ui, 24.0, |ui| {
-                ui.set_width(ui.available_width());
-                let hero_wide = ui.available_width() > 760.0;
-                let hero_text = |ui: &mut Ui| {
+            // ---- the 3 steps (one obvious action each) ----
+            let render_step = |ui: &mut Ui, num: &str, title: &str, done: bool, body: &str, btn: &str, running: bool| -> Option<u8> {
+                let mut act: Option<u8> = None;
+                glass_card(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("ACTIVE OPENCODE MODEL").size(11.0).strong().color(C_PRIMARY));
-                        let (badge, bg, fg) = if cur_online {
-                            ("Online · Free Tier", C_SUCCESS_CONTAINER, C_ON_SUCCESS_CONTAINER)
-                        } else {
-                            ("Not connected", C_ERROR_CONTAINER, C_ON_ERROR_CONTAINER)
-                        };
-                        ui.label(mono(badge, 11.0, fg).background_color(bg));
+                        ui.label(mono(num, 20.0, if done { C_GREEN } else { C_PRIMARY }));
+                        ui.label(head(title, 15.0, C_TEXT));
                     });
-                    ui.label(head(pretty_model_name(&cur_model_id), 24.0, C_TEXT));
-                    let sub = format!(
-                        "{} · {}{}",
-                        cur_provider_name,
-                        cur_model_id,
-                        cur_ctx.map(|c| format!(" · {} tok", fmt_num(c))).unwrap_or_default()
-                    );
-                    ui.label(mono(sub, 12.0, C_MUTED));
-                };
-                if hero_wide {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(body.to_string()).size(12.0).color(C_MUTED));
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| hero_text(ui));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pill_primary(ui, format!("Browse {} Models", total_models)) {
-                                self.tab = Tab::Models;
-                            }
-                            if pill_secondary(ui, "Add API Key") {
-                                self.tab = Tab::Keys;
+                            if running {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("running…").color(C_MUTED));
+                                });
+                            } else if pill_primary(ui, btn) {
+                                act = Some(1);
                             }
                         });
                     });
-                } else {
-                    ui.vertical(|ui| hero_text(ui));
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if pill_primary(ui, format!("Browse {} Models", total_models)) {
-                            self.tab = Tab::Models;
-                        }
-                        if pill_secondary(ui, "Add API Key") {
-                            self.tab = Tab::Keys;
-                        }
-                    });
+                });
+                act
+            };
+            let step1_body = if has_keys {
+                format!("✓ {} key(s) saved on this device.", n_keys)
+            } else {
+                "Free signup, no credit card. Groq, Google, OpenRouter and Felo are fastest to start.".to_string()
+            };
+            let step2_body = easy_summary
+                .clone()
+                .unwrap_or_else(|| "One click: binds every free provider and syncs all free models into OpenCode.".to_string());
+            let step3_body = if configured_ok {
+                "Open OpenCode and press /models — or switch models here anytime."
+            } else {
+                "After step 2, browse free models and click “Set Active” on any of them."
+            };
+            let mut action: Option<u8> = None;
+            if ui.available_width() < 900.0 {
+                if let Some(a) = render_step(ui, "1", "Add a free key", has_keys, &step1_body, if has_keys { "Manage keys" } else { "Add free keys" }, false) {
+                    action = Some(a);
                 }
-            });
-            ui.add_space(16.0);
+                ui.add_space(10.0);
+                if let Some(a) = render_step(ui, "2", "Easy setup", configured_ok, &step2_body, "Easy setup", easy_running) {
+                    action = Some(a + 10);
+                }
+                ui.add_space(10.0);
+                if let Some(a) = render_step(ui, "3", "Pick a model", configured_ok, step3_body, "Browse models", false) {
+                    action = Some(a + 20);
+                }
+            } else {
+                ui.columns(3, |cols| {
+                    if let Some(a) = render_step(&mut cols[0], "1", "Add a free key", has_keys, &step1_body, if has_keys { "Manage keys" } else { "Add free keys" }, false) {
+                        action = Some(a);
+                    }
+                    if let Some(a) = render_step(&mut cols[1], "2", "Easy setup", configured_ok, &step2_body, "Easy setup", easy_running) {
+                        action = Some(a + 10);
+                    }
+                    if let Some(a) = render_step(&mut cols[2], "3", "Pick a model", configured_ok, step3_body, "Browse models", false) {
+                        action = Some(a + 20);
+                    }
+                });
+            }
+            match action {
+                Some(1) => self.tab = Tab::Keys,
+                Some(11) => self.start_easy_setup(),
+                Some(21) => {
+                    self.all_providers = false;
+                    self.tab = Tab::Models;
+                }
+                _ => {}
+            }
+            ui.add_space(14.0);
+
+            // recent models (one-click reinstall)
             if !self.recents.is_empty() {
                 let recents = self.recents.clone();
                 ui.horizontal_wrapped(|ui| {
@@ -1423,12 +1613,13 @@ impl KdApp {
                         if ui.add(chip).clicked() {
                             if let Some((pid, mid)) = r.split_once('/') {
                                 if let Some(d) = DEFS.iter().find(|d| d.id == pid) {
-                                    match install_to_opencode(d, mid) {
+                                    let all_models = self.state(d.id).map(|s| s.models.clone()).unwrap_or_default();
+                                    match install_to_opencode(d, mid, &all_models) {
                                         Ok(mref) => {
                                             push_recent(&mref);
                                             self.recents = load_recents();
                                             self.current_model = mref.clone();
-                                            self.message = Some((format!("Installed to OpenCode: {}", mref), true));
+                                            self.message = Some((format!("Installed to OpenCode: {} — press /models in OpenCode", mref), true));
                                         }
                                         Err(e) => {
                                             self.message = Some((format!("Install failed: {}", e), false));
@@ -1439,65 +1630,46 @@ impl KdApp {
                         }
                     }
                 });
-                ui.add_space(16.0);
+                ui.add_space(12.0);
             }
 
-            // telemetry cards (responsive: stack on narrow windows)
-            let tele_cards: Vec<(String, String, Color32, String, String, Option<f64>)> = {
-                let names = healthy_defs.iter().map(|d| d.name).collect::<Vec<_>>().join(", ");
-                let right_limit = match usage_frac {
-                    Some(fr) => format!("{:.0}% left", (1.0 - fr) * 100.0),
-                    None => "Free Tier".to_string(),
-                };
-                vec![
-                    (
-                        "PROVIDERS".to_string(),
-                        if healthy_defs.is_empty() { "—".to_string() } else { "Healthy".to_string() },
-                        C_GREEN,
-                        format!("{} / {}", healthy_defs.len(), DEFS.len()),
-                        if names.is_empty() { "Add keys to connect providers".to_string() } else { names },
-                        None,
-                    ),
-                    (
-                        "OPENROUTER LIMIT".to_string(),
-                        right_limit,
-                        C_PRIMARY,
-                        if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() },
-                        usage_line.clone().unwrap_or_else(|| "Add an OpenRouter key to track spend".to_string()),
-                        usage_frac,
-                    ),
-                    (
-                        "MONTHLY SPEND".to_string(),
-                        "Free Tier".to_string(),
-                        C_WARN,
-                        if usage_amt.is_empty() { "—".to_string() } else { usage_amt.clone() },
-                        "OpenRouter micro-usage · no paid keys active".to_string(),
-                        None,
-                    ),
-                ]
-            };
-            if ui.available_width() < 780.0 {
-                for card in &tele_cards {
-                    glass_card(ui, |ui| {
-                        telemetry_card_inner(ui, card);
-                    });
-                    ui.add_space(12.0);
-                }
-            } else {
-                ui.columns(3, |cols| {
-                    for (i, card) in tele_cards.iter().enumerate() {
-                        glass_card(&mut cols[i], |ui| {
-                            ui.set_width(ui.available_width());
-                            telemetry_card_inner(ui, card);
-                        });
+            // status strip (glanceable)
+            glass_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("●").size(12.0).color(if healthy_count > 0 { C_GREEN } else { C_AMBER }));
+                    let mut line = format!(
+                        "{}/{} providers connected · {} models loaded · {} key(s) saved",
+                        healthy_count,
+                        DEFS.len(),
+                        total_models,
+                        n_keys
+                    );
+                    if !usage_amt.is_empty() {
+                        line.push_str(&format!(" · OpenRouter {} used · free tier", usage_amt));
                     }
+                    ui.label(mono(line, 11.0, C_MUTED));
                 });
-            }
-            ui.add_space(16.0);
+            });
+            ui.add_space(14.0);
 
             // connected providers + opencode profile
-            ui.columns(2, |cols| {
-                glass_card(&mut cols[0], |ui| {
+            if ui.available_width() < 900.0 {
+                self.connected_providers_card(ui, &loaded_ids, &usage_amt);
+                ui.add_space(12.0);
+                self.opencode_profile_card(ui, &cur_provider, &cur_model_id, &cur);
+            } else {
+                ui.columns(2, |cols| {
+                    self.connected_providers_card(&mut cols[0], &loaded_ids, &usage_amt);
+                    self.opencode_profile_card(&mut cols[1], &cur_provider, &cur_model_id, &cur);
+                });
+            }
+        });
+    }
+
+    fn connected_providers_card(&mut self, ui: &mut Ui, loaded_ids: &[&'static Def], usage_amt: &str) {
+        glass_card(ui, |ui| {
+            ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(head("Connected Providers", 15.0, C_TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1513,7 +1685,7 @@ impl KdApp {
                             ui.label(RichText::new("Loading providers…").color(C_MUTED));
                         });
                     } else {
-                        for d in &loaded_ids {
+                        for d in loaded_ids {
                             let (ok, count) = {
                                 let st = self.state(d.id).unwrap();
                                 (st.status.unwrap_or(false), st.models.len())
@@ -1542,17 +1714,20 @@ impl KdApp {
                             ui.separator();
                         }
                     }
-                });
-                // profile card
-                let json_text = format!(
-                    "{{\n  \"provider\": \"{}\",\n  \"model\": \"{}\",\n  \"enforce_free_tier\": true\n}}",
-                    cur_provider, cur_model_id
-                );
-                glass_card(&mut cols[1], |ui| {
+        });
+    }
+
+    fn opencode_profile_card(&mut self, ui: &mut Ui, cur_provider: &str, cur_model_id: &str, cur: &str) {
+        let json_text = format!(
+            "{{\n  \"provider\": \"{}\",\n  \"model\": \"{}\",\n  \"enforce_free_tier\": true\n}}",
+            cur_provider, cur_model_id
+        );
+        glass_card(ui, |ui| {
+            ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(head("OpenCode Profile", 15.0, C_TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(egui::Label::new(mono(cur.clone(), 11.0, C_PRIMARY)).truncate());
+                            ui.add(egui::Label::new(mono(cur, 11.0, C_PRIMARY)).truncate());
                         });
                     });
                     ui.add_space(6.0);
@@ -1575,75 +1750,96 @@ impl KdApp {
                         self.copied_at = Some(std::time::Instant::now());
                     }
                     ui.label(RichText::new("Live values from your OpenCode config.").size(11.0).color(C_MUTED));
-                });
-            });
         });
     }
 
-    fn model_list_widget(&mut self, ui: &mut Ui, filtered: &[ModelInfo], max_height: Option<f32>, has_key: bool) -> Option<String> {
+    fn model_list_widget(&mut self, ui: &mut Ui, items: &[(&'static Def, ModelInfo)], max_height: Option<f32>, show_provider: bool, has_key: bool, searching: bool) -> Option<String> {
         let mut clicked: Option<String> = None;
         glass_card(ui, |ui| {
             ui.set_width(ui.available_width());
-            if filtered.is_empty() {
+            if items.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
-                    ui.label(RichText::new("🔑").size(28.0).color(C_OUTLINE));
-                    ui.label(head("No models loaded yet", 15.0, C_TEXT));
-                    ui.label(RichText::new("Press Refresh to fetch endpoints, or add an API key for this provider.").size(12.0).color(C_MUTED));
-                    ui.add_space(10.0);
-                    if has_key {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new("loading models…").color(C_MUTED));
-                        });
-                    } else if pill_primary(ui, "Configure API Key") {
-                        clicked = Some("\u{1}addkey".to_string());
+                    if searching {
+                        ui.label(head("No models match", 15.0, C_TEXT));
+                        ui.label(RichText::new("Try a different search.").size(12.0).color(C_MUTED));
+                        ui.add_space(10.0);
+                        if pill_primary(ui, "Clear search") {
+                            clicked = Some("\u{1}clearsearch".to_string());
+                        }
+                    } else {
+                        ui.label(RichText::new("🔑").size(28.0).color(C_OUTLINE));
+                        ui.label(head("No models loaded yet", 15.0, C_TEXT));
+                        ui.label(RichText::new("Press Refresh to fetch endpoints, or add an API key for this provider.").size(12.0).color(C_MUTED));
+                        ui.add_space(10.0);
+                        if has_key {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("loading models…").color(C_MUTED));
+                            });
+                            ui.add_space(6.0);
+                            if pill_secondary(ui, "Refresh models") {
+                                clicked = Some("\u{1}refresh".to_string());
+                            }
+                        } else if pill_primary(ui, "Add a free API key") {
+                            clicked = Some("\u{1}addkey".to_string());
+                        }
                     }
                     ui.add_space(28.0);
                 });
             } else {
-            let mut area = ScrollArea::vertical().id_salt("models");
-            if let Some(h) = max_height {
-                area = area.max_height(h);
-            }
-            area.show(ui, |ui| {
-                for (idx, m) in filtered.iter().enumerate() {
-                    if idx > 0 {
-                        ui.separator();
-                    }
-                    let active = self.selected_model.as_deref() == Some(m.id.as_str());
-                    let fill = if active {
-                        Color32::from_rgb(0x25, 0x2B, 0x2E)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    Frame::new()
-                        .fill(fill)
-                        .corner_radius(CornerRadius::same(0))
-                        .inner_margin(Margin::symmetric(16, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    let nm = pretty_model_name(&m.id);
-                                    let t = RichText::new(nm)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(if active { C_PRIMARY } else { C_TEXT });
-                                    if ui.selectable_label(false, t).clicked() {
-                                        clicked = Some(m.id.clone());
-                                    }
-                                    ui.label(mono(m.id.clone(), 11.0, C_MUTED));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(c) = m.context {
-                                        ui.label(mono(format!("{} tok", fmt_num(c)), 11.0, C_OUTLINE));
-                                    }
+                let mut area = ScrollArea::vertical().id_salt("models");
+                if let Some(h) = max_height {
+                    area = area.max_height(h);
+                }
+                area.show(ui, |ui| {
+                    for (idx, (def, m)) in items.iter().enumerate() {
+                        if idx > 0 {
+                            ui.separator();
+                        }
+                        let is_selected = self.selected_provider.as_deref() == Some(def.id)
+                            && self.selected_model.as_deref() == Some(m.id.as_str());
+                        let is_active = self.current_model == format!("{}/{}", def.id, m.id);
+                        let fill = if is_selected {
+                            Color32::from_rgb(0x25, 0x2B, 0x2E)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        Frame::new()
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(0))
+                            .inner_margin(Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        let nm = pretty_model_name(&m.id);
+                                        let t = RichText::new(nm)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(if is_selected { C_PRIMARY } else { C_TEXT });
+                                        if ui.selectable_label(false, t).clicked() {
+                                            clicked = Some(format!("\u{1}sel:{}\u{1}{}", def.id, m.id));
+                                        }
+                                        let sub = if show_provider {
+                                            format!("{} · {}", m.id, def.name)
+                                        } else {
+                                            m.id.clone()
+                                        };
+                                        ui.label(mono(sub, 11.0, C_MUTED));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some(c) = m.context {
+                                            ui.label(mono(format!("{} tok", fmt_num(c)), 11.0, C_OUTLINE));
+                                        }
+                                        if is_active {
+                                            ui.label(mono("● in OpenCode", 11.0, C_GREEN));
+                                        }
+                                    });
                                 });
                             });
-                        });
-                }
-            });
+                    }
+                });
             }
         });
         clicked
@@ -1779,6 +1975,14 @@ impl KdApp {
                         ui.add_space(4.0);
                         ui.label(RichText::new("✓ active in OpenCode").color(C_GREEN).strong());
                     }
+                    if def.id == "pollinations" {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Note: the anonymous tier caps prompts at ~16k characters — coding-agent prompts usually exceed this. Use another provider for agent work.")
+                                .size(12.0)
+                                .color(C_AMBER),
+                        );
+                    }
                     ui.separator();
                     let bw = ui.available_width();
                     if ui
@@ -1823,523 +2027,368 @@ impl KdApp {
         clicked
     }
 
-    fn ui_search(&mut self, ui: &mut Ui) {
-        let mut total_loaded = 0usize;
-        let mut loaded_providers = 0usize;
-        for d in DEFS {
-            if let Some(st) = self.state(d.id) {
-                if st.status.is_some() {
-                    loaded_providers += 1;
-                    total_loaded += st.models.len();
-                }
-            }
-        }
-        ui.label(head("Search all models", 18.0, C_TEXT));
-        ui.label(
-            RichText::new(format!(
-                "Across {} loaded providers · {} models (press Refresh to load more)",
-                loaded_providers, total_loaded
-            ))
-            .size(12.0)
-            .color(C_MUTED),
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("🔍").size(13.0).color(C_OUTLINE));
-            let fw = (ui.available_width() - 24.0).max(160.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search_all)
-                    .hint_text("search every provider… e.g. llama, coder, gemini")
-                    .desired_width(fw)
-                    .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
-            );
-        });
-        ui.add_space(10.0);
-
-        struct Hit {
-            provider_idx: usize,
-            provider_id: String,
-            name: String,
-            id: String,
-            context: Option<u64>,
-        }
-        let q = self.search_all.trim().to_lowercase();
-        let mut hits: Vec<Hit> = Vec::new();
-        for (idx, def) in DEFS.iter().enumerate() {
-            let Some(st) = self.state(def.id) else { continue };
-            for m in &st.models {
-                if q.is_empty() {
-                    if hits.iter().filter(|h| h.provider_idx == idx).count() >= 5 {
-                        continue;
-                    }
-                } else if !(m.id.to_lowercase().contains(&q) || pretty_model_name(&m.id).to_lowercase().contains(&q)) {
-                    continue;
-                }
-                hits.push(Hit {
-                    provider_idx: idx,
-                    provider_id: def.id.to_string(),
-                    name: pretty_model_name(&m.id),
-                    id: m.id.clone(),
-                    context: m.context,
-                });
-            }
-        }
-
-        let mut goto: Option<(usize, String)> = None;
-        glass_card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if hits.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(head("No models match", 15.0, C_TEXT));
-                    ui.label(RichText::new("Try another search, or press Refresh to load providers.").size(12.0).color(C_MUTED));
-                    ui.add_space(24.0);
-                });
-                return;
-            }
-            ScrollArea::vertical().id_salt("search_results").max_height(520.0).show(ui, |ui| {
-                let mut last_provider: Option<usize> = None;
-                for hit in &hits {
-                    if last_provider != Some(hit.provider_idx) {
-                        if last_provider.is_some() {
-                            ui.separator();
-                        }
-                        ui.label(
-                            RichText::new(hit.provider_id.to_uppercase())
-                                .size(11.0)
-                                .strong()
-                                .color(C_PRIMARY),
-                        );
-                        last_provider = Some(hit.provider_idx);
-                    }
-                    let is_current = self.current_model == format!("{}/{}", hit.provider_id, hit.id);
-                    let fill = if is_current {
-                        Color32::from_rgb(0x25, 0x2B, 0x2E)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    Frame::new()
-                        .fill(fill)
-                        .corner_radius(CornerRadius::same(0))
-                        .inner_margin(Margin::symmetric(16, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    let t = RichText::new(hit.name.clone())
-                                        .size(15.0)
-                                        .strong()
-                                        .color(if is_current { C_PRIMARY } else { C_TEXT });
-                                    if ui.selectable_label(false, t).clicked() {
-                                        goto = Some((hit.provider_idx, hit.id.clone()));
-                                    }
-                                    ui.label(mono(hit.id.clone(), 11.0, C_MUTED));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(c) = hit.context {
-                                        ui.label(mono(format!("{} tok", fmt_num(c)), 11.0, C_OUTLINE));
-                                    }
-                                });
-                            });
-                        });
-                }
-            });
-        });
-        if let Some((idx, mid)) = goto {
-            self.selected = idx;
-            self.selected_model = Some(mid);
-            self.key_input.clear();
-            self.tab = Tab::Models;
-        }
-    }
-
     fn ui_models(&mut self, ui: &mut Ui) {
         ScrollArea::vertical().id_salt("models_page").show(ui, |ui| {
-        let def = self.def();
-        let has_key = def.env.is_empty() || key_for(&self.keys, def.env).is_some();
-        let (status_opt, models): (Option<bool>, Vec<ModelInfo>) = match self.state(def.id) {
-            Some(st) => (st.status, st.models.clone()),
-            None => (None, Vec::new()),
-        };
-        let latency_ms = self.state(def.id).and_then(|s| s.latency_ms);
-        let live_snapshot: Vec<(String, String)> = self
-            .state(def.id)
-            .map(|st| st.live.clone())
-            .unwrap_or_default();
-        let flt = self.search.to_lowercase();
-        let filtered: Vec<ModelInfo> = models
-            .iter()
-            .filter(|m| flt.is_empty() || m.id.to_lowercase().contains(&flt))
-            .cloned()
-            .collect();
-        let (_, _, summary) = rate_for(def.id);
-        let usage_short = if def.id == "openrouter" {
-            self.or_usage
-                .as_ref()
-                .map(|(l, _)| {
-                    let s = l.split(" used").next().unwrap_or(l);
-                    s.split(" / ").next().unwrap_or(s).trim().to_string()
-                })
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+            // provider chips (big tap targets, status dot per provider)
+            ScrollArea::horizontal().id_salt("provider_chips").max_height(48.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if provider_chip(ui, "All providers", self.all_providers) {
+                        self.all_providers = true;
+                    }
+                    ui.add_space(6.0);
+                    for (i, def) in DEFS.iter().enumerate() {
+                        let chosen = !self.all_providers && self.selected == i;
+                        let dot_color = match self.state(def.id).and_then(|s| s.status) {
+                            Some(true) => C_GREEN,
+                            Some(false) => C_RED,
+                            None => {
+                                if def.env.is_empty() || key_for(&self.keys, def.env).is_some() {
+                                    C_WARN
+                                } else {
+                                    C_OUTLINE
+                                }
+                            }
+                        };
+                        ui.label(RichText::new("●").size(11.0).color(dot_color));
+                        if provider_chip(ui, def.name, chosen) {
+                            self.all_providers = false;
+                            self.selected = i;
+                            self.selected_provider = Some(def.id.to_string());
+                            self.selected_model = None;
+                            self.key_input.clear();
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+            ui.add_space(10.0);
 
-        // provider header row
-        ui.horizontal_wrapped(|ui| {
-            ui.label(head(def.name, 18.0, C_TEXT));
-            let (badge, bg, fg) = match status_opt {
-                Some(true) => ("OK", C_SUCCESS_CONTAINER, C_ON_SUCCESS_CONTAINER),
-                Some(false) => ("FAIL", C_ERROR_CONTAINER, C_ON_ERROR_CONTAINER),
-                None => {
-                    if has_key {
-                        ("LOADING", Color32::from_rgb(0x45, 0x1A, 0x03), Color32::from_rgb(0xFD, 0xE6, 0x8A))
-                    } else {
-                        ("NO KEY", C_ERROR_CONTAINER, C_ON_ERROR_CONTAINER)
+            // search (global in All mode, filter in single-provider mode)
+            let searching = if self.all_providers {
+                !self.search_all.trim().is_empty()
+            } else {
+                !self.search.trim().is_empty()
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("🔍").size(13.0).color(C_OUTLINE));
+                let fw = (ui.available_width() - 24.0).max(160.0);
+                let hint = if self.all_providers {
+                    "Search all providers… e.g. llama"
+                } else {
+                    "Filter models… e.g. llama"
+                };
+                let field = if self.all_providers { &mut self.search_all } else { &mut self.search };
+                ui.add(
+                    egui::TextEdit::singleline(field)
+                        .hint_text(hint)
+                        .desired_width(fw)
+                        .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
+                );
+            });
+            ui.add_space(10.0);
+
+            // build items + details context
+            let items: Vec<(&'static Def, ModelInfo)>;
+            let details_def: &'static Def;
+            let details_models: Vec<ModelInfo>;
+            let status_opt: Option<bool>;
+            let latency_ms: Option<u64>;
+            let live_snapshot: Vec<(String, String)>;
+            let has_key: bool;
+            if self.all_providers {
+                let q = self.search_all.trim().to_lowercase();
+                let mut its: Vec<(&'static Def, ModelInfo)> = Vec::new();
+                let mut loaded_n = 0usize;
+                for def in DEFS {
+                    if let Some(st) = self.state(def.id) {
+                        if matches!(st.status, Some(true)) {
+                            loaded_n += 1;
+                        }
+                        for m in &st.models {
+                            if q.is_empty()
+                                || m.id.to_lowercase().contains(&q)
+                                || pretty_model_name(&m.id).to_lowercase().contains(&q)
+                            {
+                                its.push((def, m.clone()));
+                            }
+                        }
                     }
                 }
-            };
-            ui.label(mono(badge, 11.0, fg).background_color(bg));
-            if status_opt.is_none() && has_key {
-                ui.spinner();
-            }
-            let sub = if def.id == "openrouter" && !usage_short.is_empty() {
-                format!("{} used · free tier · {}", usage_short, summary)
-            } else {
-                summary.to_string()
-            };
-            ui.label(RichText::new(sub).size(12.0).color(C_MUTED));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(mono(format!("{} models ({} shown)", models.len(), filtered.len()), 11.0, C_MUTED));
-            });
-        });
-        ui.add_space(8.0);
-        // full-width filter
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("🔍").size(13.0).color(C_OUTLINE));
-            let fw = (ui.available_width() - 24.0).max(160.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("filter: type model name... e.g. gpt, llama, coder")
-                    .desired_width(fw)
-                    .font(egui::FontId::new(13.0, egui::FontFamily::Monospace)),
-            );
-        });
-        ui.add_space(10.0);
-
-        // sync selection default
-        if self.selected_model.is_none() {
-            if let Some(first) = filtered.first() {
-                self.selected_model = Some(first.id.clone());
-            }
-        }
-
-        let mut clicked: Option<String> = None;
-        if ui.available_width() < 900.0 {
-            clicked = self.model_list_widget(ui, &filtered, Some(260.0), has_key);
-            ui.add_space(12.0);
-            if let Some(c2) = self.model_details_widget(ui, &models, def, status_opt, latency_ms, live_snapshot.as_slice()) {
-                clicked = Some(c2);
-            }
-        } else {
-            ui.columns(2, |cols| {
-                if let Some(c1) = self.model_list_widget(&mut cols[0], &filtered, None, has_key) {
-                    clicked = Some(c1);
+                ui.label(
+                    RichText::new(format!(
+                        "{} models matching · {} providers connected — click a model, then Set Active",
+                        its.len(),
+                        loaded_n
+                    ))
+                    .size(12.0)
+                    .color(C_MUTED),
+                );
+                ui.add_space(8.0);
+                let pick = its
+                    .iter()
+                    .find(|(d, m)| {
+                        self.selected_provider.as_deref() == Some(d.id)
+                            && self.selected_model.as_deref() == Some(m.id.as_str())
+                    })
+                    .or_else(|| its.first());
+                match pick {
+                    Some((d, _)) => {
+                        let st = self.state(d.id);
+                        details_def = d;
+                        details_models = st.map(|s| s.models.clone()).unwrap_or_default();
+                        status_opt = st.and_then(|s| s.status);
+                        latency_ms = st.and_then(|s| s.latency_ms);
+                        live_snapshot = st.map(|s| s.live.clone()).unwrap_or_default();
+                    }
+                    None => {
+                        details_def = self.def();
+                        details_models = Vec::new();
+                        status_opt = None;
+                        latency_ms = None;
+                        live_snapshot = Vec::new();
+                    }
                 }
-                if let Some(c2) = self.model_details_widget(&mut cols[1], &models, def, status_opt, latency_ms, live_snapshot.as_slice()) {
+                items = its;
+                has_key = !self.keys.is_empty();
+            } else {
+                let def = self.def();
+                has_key = def.env.is_empty() || key_for(&self.keys, def.env).is_some();
+                let (st_opt, models): (Option<bool>, Vec<ModelInfo>) = match self.state(def.id) {
+                    Some(st) => (st.status, st.models.clone()),
+                    None => (None, Vec::new()),
+                };
+                let flt = self.search.to_lowercase();
+                items = models
+                    .iter()
+                    .filter(|m| flt.is_empty() || m.id.to_lowercase().contains(&flt))
+                    .map(|m| (def, m.clone()))
+                    .collect();
+                ui.horizontal(|ui| {
+                    ui.label(head(def.name, 18.0, C_TEXT));
+                    let (badge, bg, fg) = match st_opt {
+                        Some(true) => ("OK", C_SUCCESS_CONTAINER, C_ON_SUCCESS_CONTAINER),
+                        Some(false) => ("FAIL", C_ERROR_CONTAINER, C_ON_ERROR_CONTAINER),
+                        None => {
+                            if has_key {
+                                ("LOADING", Color32::from_rgb(0x45, 0x1A, 0x03), Color32::from_rgb(0xFD, 0xE6, 0x8A))
+                            } else {
+                                ("NO KEY", C_ERROR_CONTAINER, C_ON_ERROR_CONTAINER)
+                            }
+                        }
+                    };
+                    ui.label(mono(badge, 11.0, fg).background_color(bg));
+                    let (_, _, summary) = rate_for(def.id);
+                    ui.label(RichText::new(summary.to_string()).size(12.0).color(C_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(mono(format!("{} models ({} shown)", models.len(), items.len()), 11.0, C_MUTED));
+                    });
+                });
+                ui.add_space(8.0);
+                details_def = def;
+                details_models = models;
+                status_opt = st_opt;
+                latency_ms = self.state(def.id).and_then(|s| s.latency_ms);
+                live_snapshot = self.state(def.id).map(|s| s.live.clone()).unwrap_or_default();
+            }
+
+            // sync default selection to first item
+            if self.selected_model.is_none() {
+                if let Some((d, m)) = items.first() {
+                    self.selected_provider = Some(d.id.to_string());
+                    self.selected_model = Some(m.id.clone());
+                }
+            }
+
+            let show_provider = self.all_providers;
+            let mut clicked: Option<String> = None;
+            if ui.available_width() < 900.0 {
+                clicked = self.model_list_widget(ui, &items, Some(300.0), show_provider, has_key, searching);
+                ui.add_space(12.0);
+                if let Some(c2) = self.model_details_widget(ui, &details_models, details_def, status_opt, latency_ms, live_snapshot.as_slice()) {
                     clicked = Some(c2);
                 }
-            });
-        }
-        if let Some(c) = clicked {
-            if let Some(mid) = c.strip_prefix("\u{1}copy:") {
-                ui.ctx().copy_text(mid.to_string());
-                self.message = Some((format!("Copied model ID: {}", mid), true));
-            } else if let Some(mid) = c.strip_prefix("\u{1}install:") {
-                self.selected_model = Some(mid.to_string());
-                self.do_install();
-            } else if c == "\u{1}live" {
-                self.start_live_limits();
-            } else if c == "\u{1}addkey" {
-                self.tab = Tab::Keys;
             } else {
-                self.selected_model = Some(c);
+                ui.columns(2, |cols| {
+                    if let Some(c1) = self.model_list_widget(&mut cols[0], &items, None, show_provider, has_key, searching) {
+                        clicked = Some(c1);
+                    }
+                    if let Some(c2) = self.model_details_widget(&mut cols[1], &details_models, details_def, status_opt, latency_ms, live_snapshot.as_slice()) {
+                        clicked = Some(c2);
+                    }
+                });
             }
-        }
+            if let Some(c) = clicked {
+                if let Some(rest) = c.strip_prefix("\u{1}sel:") {
+                    if let Some((pid, mid)) = rest.split_once('\u{1}') {
+                        self.selected_provider = Some(pid.to_string());
+                        if let Some(i) = DEFS.iter().position(|d| d.id == pid) {
+                            self.selected = i;
+                        }
+                        self.selected_model = Some(mid.to_string());
+                        self.key_input.clear();
+                    }
+                } else if let Some(mid) = c.strip_prefix("\u{1}copy:") {
+                    ui.ctx().copy_text(mid.to_string());
+                    self.message = Some((format!("Copied model ID: {}", mid), true));
+                } else if let Some(mid) = c.strip_prefix("\u{1}install:") {
+                    self.selected_provider = Some(details_def.id.to_string());
+                    self.selected_model = Some(mid.to_string());
+                    self.do_install();
+                } else if c == "\u{1}live" {
+                    self.selected_provider = Some(details_def.id.to_string());
+                    self.start_live_limits();
+                } else if c == "\u{1}addkey" {
+                    self.tab = Tab::Keys;
+                } else if c == "\u{1}refresh" {
+                    self.refresh();
+                } else if c == "\u{1}clearsearch" {
+                    if self.all_providers {
+                        self.search_all.clear();
+                    } else {
+                        self.search.clear();
+                    }
+                }
+            }
+        });
+    }
+
+    fn key_card(&mut self, ui: &mut Ui, idx: usize, d: &'static Def, masked: &Option<String>, status: &Option<bool>) {
+        glass_card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(head(d.name, 15.0, C_TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (txt, col) = match status {
+                        Some(true) => ("OK", C_GREEN),
+                        Some(false) => ("FAIL", C_RED),
+                        None => {
+                            if d.env.is_empty() || masked.is_some() {
+                                ("…", C_WARN)
+                            } else {
+                                ("no key", C_OUTLINE)
+                            }
+                        }
+                    };
+                    ui.label(mono(txt, 11.0, col));
+                });
+            });
+            let (_, _, summary) = rate_for(d.id);
+            ui.label(mono(summary, 11.0, C_MUTED));
+            if d.env.is_empty() {
+                ui.label(RichText::new("No key needed — this provider works out of the box.").size(12.0).color(C_GREEN));
+                return;
+            }
+            if let Some(v) = masked {
+                ui.label(mono(mask_key(v), 11.0, C_AMBER));
+            } else {
+                ui.label(RichText::new("No key saved yet.").size(12.0).color(C_MUTED));
+            }
+            if d.signup.starts_with("http") {
+                ui.hyperlink_to(mono(d.signup, 11.0, C_PRIMARY), d.signup);
+            }
+            let expanded = self.key_expanded && self.selected == idx;
+            if expanded {
+                ui.add_space(6.0);
+                ui.label(RichText::new(d.steps).size(11.0).color(C_MUTED));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("env var:").color(C_MUTED));
+                    ui.label(mono(d.env, 12.0, C_PRIMARY));
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(d.env.to_string());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let input_w = (ui.available_width() * 0.55).clamp(160.0, 420.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.key_input)
+                            .password(!self.show_key)
+                            .hint_text("paste API key…")
+                            .desired_width(input_w),
+                    );
+                    let eye = if self.show_key { "Hide" } else { "Show" };
+                    if ui.button(eye).clicked() {
+                        self.show_key = !self.show_key;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if pill_secondary(ui, "Test Connection") {
+                        let candidate = if !self.key_input.trim().is_empty() {
+                            self.key_input.trim().to_string()
+                        } else {
+                            masked.clone().unwrap_or_default()
+                        };
+                        self.test_connection(candidate);
+                    }
+                    if pill_primary(ui, "Save API Key") {
+                        let had_input = !self.key_input.trim().is_empty();
+                        self.save_key();
+                        if had_input {
+                            self.key_expanded = false;
+                        }
+                    }
+                    if masked.is_some() && pill_secondary(ui, "Remove key") {
+                        self.remove_key();
+                        self.key_expanded = false;
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        self.key_expanded = false;
+                        self.key_input.clear();
+                    }
+                });
+            } else {
+                ui.add_space(6.0);
+                let clicked = if masked.is_some() {
+                    pill_secondary(ui, "Replace key")
+                } else {
+                    pill_primary(ui, "Add free key")
+                };
+                if clicked {
+                    self.selected = idx;
+                    self.key_input.clear();
+                    self.key_expanded = true;
+                }
+            }
         });
     }
 
     fn ui_keys(&mut self, ui: &mut Ui) {
         ScrollArea::vertical().id_salt("keys_page").show(ui, |ui| {
-        let def = self.def();
-        ui.label(head(format!("{} — API key", def.name), 20.0, C_TEXT));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Provider:").color(C_MUTED));
-            egui::ComboBox::from_id_salt("provider_combo")
-                .selected_text(def.name)
-                .show_ui(ui, |ui| {
-                    for (i, d) in DEFS.iter().enumerate() {
-                        if ui.selectable_label(i == self.selected, d.name).clicked() {
-                            self.selected = i;
-                            self.key_input.clear();
-                        }
-                    }
-                });
-            ui.label(RichText::new("(or pick in the left rail)").size(12.0).color(C_MUTED));
-        });
-        ui.add_space(10.0);
-        glass_card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if def.env.is_empty() {
-                ui.label(RichText::new("This provider is free with no sign-up — no API key needed.").color(C_GREEN));
-                return;
-            }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("env var:").color(C_MUTED));
-                ui.label(mono(def.env, 12.0, C_PRIMARY));
-                if ui.small_button("Copy").clicked() {
-                    ui.ctx().copy_text(def.env.to_string());
+            ui.label(head("API keys", 20.0, C_TEXT));
+            ui.label(
+                RichText::new("Free keys only — stored on this device in ~/.kd_ai/keys.env (mode 600). Click a provider's button, paste its free key, done.")
+                    .size(12.0)
+                    .color(C_MUTED),
+            );
+            ui.add_space(12.0);
+            let grid_rows: Vec<(usize, &'static Def, Option<String>, Option<bool>)> = DEFS
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    (
+                        i,
+                        d,
+                        if d.env.is_empty() { None } else { key_for(&self.keys, d.env) },
+                        self.state(d.id).and_then(|s| s.status),
+                    )
+                })
+                .collect();
+            if ui.available_width() < 780.0 {
+                for (i, d, masked, status) in &grid_rows {
+                    self.key_card(ui, *i, d, masked, status);
+                    ui.add_space(10.0);
                 }
-            });
-            let cur = key_for(&self.keys, def.env);
-            ui.add_space(4.0);
-            if let Some(v) = &cur {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("current key:").color(C_MUTED));
-                    ui.label(mono(mask_key(v), 12.0, C_AMBER));
-                });
             } else {
-                ui.label(RichText::new("current key: not set").color(C_MUTED));
-            }
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("API Key:").color(C_TEXT));
-                let input_w = (ui.available_width() * 0.55).clamp(180.0, 420.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.key_input)
-                        .password(!self.show_key)
-                        .hint_text("paste API key…")
-                        .desired_width(input_w),
-                );
-                let eye = if self.show_key { "Hide" } else { "Show" };
-                if ui.button(eye).clicked() {
-                    self.show_key = !self.show_key;
-                }
-            });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                if pill_secondary(ui, "Test Connection") {
-                    let candidate = if !self.key_input.trim().is_empty() {
-                        self.key_input.trim().to_string()
-                    } else {
-                        cur.clone().unwrap_or_default()
-                    };
-                    self.test_connection(candidate);
-                }
-                if pill_primary(ui, "Save API Key") {
-                    self.save_key();
-                }
-                if cur.is_some()
-                    && pill_secondary(ui, "Remove key") {
-                        self.remove_key();
+                ui.columns(2, |cols| {
+                    for (n, (i, d, masked, status)) in grid_rows.iter().enumerate() {
+                        self.key_card(&mut cols[n % 2], *i, d, masked, status);
                     }
-            });
-            ui.add_space(6.0);
-            ui.label(RichText::new("Keys are stored only in ~/.kd_ai/keys.env (mode 600). Use the Guide tab if you need a free key.").size(12.0).color(C_MUTED));
-        });
-        ui.add_space(12.0);
-        ui.label(head("All providers", 14.0, C_TEXT));
-        ui.add_space(6.0);
-        let grid_rows: Vec<(usize, &'static Def, Option<String>, Option<bool>)> = DEFS
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                (i, d, if d.env.is_empty() { None } else { key_for(&self.keys, d.env) }, self.state(d.id).and_then(|s| s.status))
-            })
-            .collect();
-        let mut configure_idx: Option<usize> = None;
-        let mut render_grid_card = |ui2: &mut Ui, idx: usize, d: &Def, masked: &Option<String>, status: &Option<bool>| {
-            glass_card(ui2, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(head(d.name, 15.0, C_TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (txt, col) = match status {
-                            Some(true) => ("OK", C_GREEN),
-                            Some(false) => ("FAIL", C_RED),
-                            None => {
-                                if d.env.is_empty() || masked.is_some() {
-                                    ("…", C_WARN)
-                                } else {
-                                    ("no key", C_OUTLINE)
-                                }
-                            }
-                        };
-                        ui.label(mono(txt, 11.0, col));
-                    });
                 });
-                let (_, _, summary) = rate_for(d.id);
-                ui.label(mono(summary, 11.0, C_MUTED));
-                if d.env.is_empty() {
-                    ui.label(mono("no key needed (free endpoint)", 11.0, C_GREEN));
-                } else if let Some(v) = masked {
-                    ui.label(mono(mask_key(v), 11.0, C_AMBER));
-                } else {
-                    ui.label(RichText::new("No key saved").size(12.0).color(C_MUTED));
-                }
-                if ui.small_button("Configure").clicked() {
-                    configure_idx = Some(idx);
-                }
-            });
-        };
-        if ui.available_width() < 780.0 {
-            for (i, d, masked, status) in &grid_rows {
-                render_grid_card(ui, *i, d, masked, status);
-                ui.add_space(10.0);
             }
-        } else {
-            ui.columns(2, |cols| {
-                for (n, (i, d, masked, _status)) in grid_rows.iter().enumerate() {
-                    let col = n % 2;
-                    glass_card(&mut cols[col], |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(head(d.name, 15.0, C_TEXT));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (txt, colr) = match _status {
-                                    Some(true) => ("OK", C_GREEN),
-                                    Some(false) => ("FAIL", C_RED),
-                                    None => {
-                                        if d.env.is_empty() || masked.is_some() {
-                                            ("…", C_WARN)
-                                        } else {
-                                            ("no key", C_OUTLINE)
-                                        }
-                                    }
-                                };
-                                ui.label(mono(txt, 11.0, colr));
-                            });
-                        });
-                        let (_, _, summary) = rate_for(d.id);
-                        ui.label(mono(summary, 11.0, C_MUTED));
-                        if d.env.is_empty() {
-                            ui.label(mono("no key needed (free endpoint)", 11.0, C_GREEN));
-                        } else if let Some(v) = masked {
-                            ui.label(mono(mask_key(v), 11.0, C_AMBER));
-                        } else {
-                            ui.label(RichText::new("No key saved").size(12.0).color(C_MUTED));
-                        }
-                        if ui.small_button("Configure").clicked() {
-                            configure_idx = Some(*i);
-                        }
-                    });
-                }
-            });
-        }
-        if let Some(i) = configure_idx {
-            self.selected = i;
-            self.key_input.clear();
-        }
         });
     }
 
-    fn ui_guide(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical().id_salt("guide_page").show(ui, |ui| {
-        let def = self.def();
-        ui.label(head("OpenCode Free-Tier Setup Guide", 18.0, C_TEXT));
-        ui.label(
-            RichText::new("Route zero-cost inference endpoints into OpenCode with automatic rate-limit awareness.")
-                .size(12.0)
-                .color(C_MUTED),
-        );
-        ui.add_space(14.0);
-        let steps: [(&str, &str, &str); 3] = [
-            ("STEP 1", "Add Provider Keys", "Open the API Keys tab and paste free-tier keys from OpenRouter, Google AI Studio, or Groq."),
-            ("STEP 2", "Monitor Quotas", "Check RPM and daily request headroom before long coding sessions to avoid 429 throttling."),
-            ("STEP 3", "Bind to OpenCode", "Click Set Active in OpenCode on any model to write it straight into your active profile."),
-        ];
-        if ui.available_width() < 780.0 {
-            for (tag, title, body) in &steps {
-                glass_card(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(mono(*tag, 11.0, C_PRIMARY));
-                    ui.label(head(*title, 15.0, C_TEXT));
-                    ui.label(RichText::new(*body).size(12.0).color(C_MUTED));
-                });
-                ui.add_space(12.0);
-            }
-        } else {
-            ui.columns(3, |cols| {
-                for (i, (tag, title, body)) in steps.iter().enumerate() {
-                    let _ = i;
-                    glass_card(&mut cols[i], |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(mono(*tag, 11.0, C_PRIMARY));
-                        ui.label(head(*title, 15.0, C_TEXT));
-                        ui.label(RichText::new(*body).size(12.0).color(C_MUTED));
-                    });
-                }
-            });
-            ui.add_space(14.0);
-        }
-
-        // selected provider signup guide
-        glass_card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(head(format!("{} — get a free key", def.name), 15.0, C_TEXT));
-            ui.add_space(6.0);
-            if def.signup.starts_with("http") {
-                ui.hyperlink_to(RichText::new(def.signup).color(C_PRIMARY), def.signup);
-            } else {
-                ui.label(RichText::new(def.signup).color(C_MUTED));
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new(def.steps).size(13.0).color(C_TEXT));
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("env var:").color(C_MUTED));
-                let env_name = if def.env.is_empty() { "(none needed)" } else { def.env };
-                ui.label(mono(env_name, 12.0, C_AMBER));
-                if !def.env.is_empty() && ui.small_button("Copy").clicked() {
-                    ui.ctx().copy_text(def.env.to_string());
-                }
-            });
-            if !def.base.is_empty() {
-                ui.label(mono(format!("base: {}", def.base), 11.0, C_MUTED));
-            }
-        });
-        ui.add_space(14.0);
-
-        // live config preview from the real opencode config
-        let (cp, cm) = match self.current_model.split_once('/') {
-            Some((p, m)) => (p.to_string(), m.to_string()),
-            None => (String::new(), self.current_model.clone()),
-        };
-        let json_text = format!(
-            "{{\n  \"provider\": \"{}\",\n  \"model\": \"{}\",\n  \"enforce_free_tier\": true\n}}",
-            cp, cm
-        );
-        glass_card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("OPENCODE CONFIG PREVIEW (opencode/default)").size(11.0).strong().color(C_OUTLINE));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(mono(self.current_model.clone(), 11.0, C_PRIMARY));
-                });
-            });
-            ui.add_space(8.0);
-            Frame::new()
-                .fill(Color32::from_rgb(0x0A, 0x0F, 0x12))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(62, 72, 79, 120)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.label(mono(json_text, 12.0, C_TEXT));
-                });
-        });
-        });
-    }
 }
 
 fn setup_fonts(ctx: &Context) {
@@ -2466,8 +2515,8 @@ mod tests {
                 latency_ms: None,
                 live: Vec::new(),
                 models: vec![
-                    ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: Some(4096), price_in: "0.01".into(), price_out: "0.02".into(), owned_by: "test".into() },
-                    ModelInfo { id: "mixtral-test-8x7b".into(), context: Some(32_768), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new() },
+                    ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: Some(4096), price_in: "0.01".into(), price_out: "0.02".into(), owned_by: "test".into(), non_chat: false },
+                    ModelInfo { id: "mixtral-test-8x7b".into(), context: Some(32_768), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new(), non_chat: false },
                 ],
             },
         );
@@ -2475,17 +2524,12 @@ mod tests {
         assert_eq!(harness.state().tab, Tab::Home);
         assert!(harness.query_by_label("Connected Providers").is_some(), "home renders connected providers");
 
-        // nav: Home -> Providers & Models
-        click_label(&mut harness, "Providers & Models");
+        // nav: Home -> Models
+        click_label(&mut harness, "Models");
         assert_eq!(harness.state().tab, Tab::Models);
 
-        // sidebar: pick Groq (leftmost "Groq" node = sidebar card)
-        {
-            let nodes: Vec<_> = harness.get_all_by_label("Groq").collect();
-            assert!(!nodes.is_empty());
-            let sidebar = nodes.iter().min_by(|a, b| a.rect().left().partial_cmp(&b.rect().left()).unwrap()).unwrap();
-            sidebar.click();
-        }
+        // provider chip: pick Groq
+        click_label(&mut harness, "Groq");
         harness.step();
         assert_eq!(harness.state().def().id, "groq");
 
@@ -2503,10 +2547,34 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(opencode_cfg_path()).unwrap()).unwrap();
         assert_eq!(cfg["model"], "groq/llama-test-70b");
         assert_eq!(harness.state().current_model, "groq/llama-test-70b");
+        // every loaded chat model must be registered in the provider's
+        // models map (otherwise OpenCode reports "Model unavailable"),
+        // and the legacy fake `default` placeholder must be gone
+        let groq_models = cfg["providers"]["groq"]["models"].as_object().expect("groq models map");
+        assert!(groq_models.contains_key("llama-test-70b"), "chosen model registered: {:?}", groq_models.keys().collect::<Vec<_>>());
+        assert!(groq_models.contains_key("mixtral-test-8x7b"), "all loaded models registered");
+        assert!(!groq_models.contains_key("default"), "no fake default model");
+        assert_eq!(groq_models["llama-test-70b"]["limit"]["context"], 131_072);
 
-        // nav: Add API Key -> type a key -> save
-        click_label(&mut harness, "Add API Key");
+        // nav: API Keys -> expand Groq card -> type a key -> save
+        click_label(&mut harness, "API Keys");
         assert_eq!(harness.state().tab, Tab::Keys);
+        assert!(harness.query_by_label_contains("console.groq").is_some(), "groq signup link visible on its card");
+        {
+            harness.step();
+            let gy = harness.query_by_label("Groq").expect("groq heading").rect().top();
+            let cands: Vec<_> = harness.get_all_by_label("Add free key").collect();
+            assert!(!cands.is_empty(), "an Add free key button exists");
+            let btn = cands
+                .iter()
+                .filter(|a| a.rect().top() > gy)
+                .min_by(|a, b| (a.rect().top() - gy).partial_cmp(&(b.rect().top() - gy)).unwrap())
+                .unwrap();
+            btn.click();
+        }
+        harness.step();
+        harness.step();
+        harness.step();
         let inputs: Vec<_> = harness.get_all_by_role(egui::accesskit::Role::PasswordInput).collect();
         assert_eq!(inputs.len(), 1, "exactly one text input on keys page");
         inputs[0].click();
@@ -2516,11 +2584,6 @@ mod tests {
         click_label(&mut harness, "Save API Key");
         let keys_file = std::fs::read_to_string(keys_path()).unwrap();
         assert!(keys_file.contains("GROQ_API_KEY=gsk_fake_test_key"), "key persisted: {}", keys_file);
-
-        // nav: Guide shows signup link for groq
-        click_label(&mut harness, "Guide");
-        assert_eq!(harness.state().tab, Tab::Guide);
-        assert!(harness.query_by_label_contains("console.groq").is_some(), "guide signup link visible");
 
         // back Home
         click_label(&mut harness, "Home");
@@ -2535,14 +2598,16 @@ mod tests {
                 latency_ms: None,
                 live: Vec::new(),
                 models: vec![
-                    ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: Some(4096), price_in: "0.01".into(), price_out: "0.02".into(), owned_by: "test".into() },
+                    ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: Some(4096), price_in: "0.01".into(), price_out: "0.02".into(), owned_by: "test".into(), non_chat: false },
                 ],
             },
         );
         harness.step();
-        // nav: Search all providers -> type -> click result -> lands on Models
-        click_label(&mut harness, "Search");
-        assert_eq!(harness.state().tab, Tab::Search);
+        // Models -> All providers -> global search -> click result (stays on Models)
+        click_label(&mut harness, "Models");
+        assert_eq!(harness.state().tab, Tab::Models);
+        click_label(&mut harness, "All providers");
+        harness.step();
         {
             let inputs: Vec<_> = harness.get_all_by_role(egui::accesskit::Role::TextInput).collect();
             assert_eq!(inputs.len(), 1, "one search input");
@@ -2571,13 +2636,13 @@ mod tests {
                     status: Some(true),
                     latency_ms: None,
                     live: Vec::new(),
-                    models: vec![ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new() }],
+                    models: vec![ModelInfo { id: "llama-test-70b".into(), context: Some(131_072), max_out: None, price_in: String::new(), price_out: String::new(), owned_by: String::new(), non_chat: false }],
                 },
             );
             harness.step();
-            click_label(&mut harness, "Providers & Models");
+            click_label(&mut harness, "Models");
             assert_eq!(harness.state().tab, Tab::Models, "models tab at {}x{}", w, h);
-            click_label(&mut harness, "Add API Key");
+            click_label(&mut harness, "API Keys");
             assert_eq!(harness.state().tab, Tab::Keys, "keys tab at {}x{}", w, h);
             click_label(&mut harness, "Home");
             assert_eq!(harness.state().tab, Tab::Home, "home tab at {}x{}", w, h);
@@ -2606,8 +2671,11 @@ mod tests {
             ("workspace_1220", 1220.0, 780.0, true),
             ("home_760", 760.0, 600.0, false),
             ("keys_1220", 1220.0, 780.0, false),
-            ("guide_1220", 1220.0, 780.0, false),
+            ("keys_open_1220", 1220.0, 780.0, false),
             ("search_1220", 1220.0, 780.0, false),
+            ("home_480", 480.0, 640.0, false),
+            ("home_fresh_480", 480.0, 640.0, false),
+            ("workspace_480", 480.0, 640.0, true),
         ] {
             let mut harness = Harness::builder()
                 .with_size(egui::Vec2::new(w, h))
@@ -2621,7 +2689,6 @@ mod tests {
             let counts: std::collections::HashMap<&str, usize> = [
                 ("openrouter", 434usize),
                 ("google", 70),
-                ("chutes", 23),
                 ("groq", 11),
                 ("pollinations", 1),
             ]
@@ -2637,6 +2704,7 @@ mod tests {
                         price_in: String::new(),
                         price_out: String::new(),
                         owned_by: String::new(),
+                        non_chat: false,
                     })
                     .collect();
                 if def.id == "openrouter" && !models.is_empty() {
@@ -2646,7 +2714,7 @@ mod tests {
                         max_out: Some(4096),
                         price_in: "0".into(),
                         price_out: "0".into(),
-                        owned_by: "meta".into(),
+                        owned_by: "meta".into(), non_chat: false,
                     };
                 }
                 harness.state_mut().states.insert(
@@ -2664,12 +2732,19 @@ mod tests {
                 harness.state_mut().tab = Tab::Models;
                 harness.state_mut().selected_model =
                     Some("meta-llama/llama-3.3-70b-instruct:free".into());
+            } else if name.contains("home_fresh") {
+                harness.state_mut().keys.clear();
+                harness.state_mut().current_model = "none".to_string();
+                harness.state_mut().states.clear();
+            } else if name.contains("keys_open") {
+                harness.state_mut().tab = Tab::Keys;
+                harness.state_mut().selected = DEFS.iter().position(|d| d.id == "groq").unwrap();
+                harness.state_mut().key_expanded = true;
             } else if name.contains("keys") {
                 harness.state_mut().tab = Tab::Keys;
-            } else if name.contains("guide") {
-                harness.state_mut().tab = Tab::Guide;
             } else if name.contains("search") {
-                harness.state_mut().tab = Tab::Search;
+                harness.state_mut().tab = Tab::Models;
+                harness.state_mut().all_providers = true;
                 harness.state_mut().search_all = "llama".to_string();
             }
             harness.step();
