@@ -96,7 +96,7 @@ fn jq(args: &[&str]) -> String {
     ensure_opencode_config();
     let mut cmd = Command::new("jq");
     cmd.args(args);
-    cmd.arg(&opencode_config_path());
+    cmd.arg(opencode_config_path());
     let out = run(&mut cmd);
     if !out.status.success() {
         panic!("jq failed: {}", String::from_utf8_lossy(&out.stderr));
@@ -111,7 +111,7 @@ fn write_opencode_config(content: &str) {
         let _ = std::fs::create_dir_all(dir);
     }
     let trimmed = content.trim_end().to_string();
-    std::fs::write(&opencode_config_path(), format!("{}\n", trimmed)).unwrap();
+    std::fs::write(opencode_config_path(), format!("{}\n", trimmed)).unwrap();
 }
 
 fn ensure_opencode_config() {
@@ -167,6 +167,22 @@ fn prompt_read() -> String {
     s.trim().to_string()
 }
 
+/// Read a line without echoing it (for API keys).
+fn prompt_secret() -> String {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("stty").arg("-echo").status();
+        let v = prompt_read();
+        let _ = Command::new("stty").arg("echo").status();
+        println!();
+        v
+    }
+    #[cfg(not(unix))]
+    {
+        prompt_read()
+    }
+}
+
 fn curl_status(url: &str, headers: &[(&str, String)]) -> u16 {
     let mut cmd = Command::new("curl");
     cmd.arg("-s").arg("-m").arg("10").arg("-o").arg("/dev/null").arg("-w").arg("%{http_code}");
@@ -192,6 +208,7 @@ fn curl_get(url: &str, key: &str) -> Option<String> {
 }
 
 /// Run jq with the given filter, feeding it `input` on stdin.
+/// Returns an empty string on any jq error (non-JSON input, broken pipe, ...).
 fn jq_stdin(filter: &str, input: &str) -> String {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -199,22 +216,25 @@ fn jq_stdin(filter: &str, input: &str) -> String {
     cmd.args(["-r", filter]);
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn jq");
+    cmd.stderr(Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).unwrap();
+        let _ = stdin.write_all(input.as_bytes());
     }
-    let out = child.wait_with_output().expect("wait jq");
-    if !out.status.success() {
-        panic!("jq failed: {}", String::from_utf8_lossy(&out.stderr));
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
+        _ => String::new(),
     }
-    String::from_utf8_lossy(&out.stdout).to_string()
 }
 
 // ---------- provider info from opencode config ----------
 
 fn provider_entries() -> Vec<(String, String, String)> {
     ensure_opencode_config();
-    let out = jq(&["-r", r#".providers | to_entries[] | [.key, .value.settings.baseURL, .value.env[0]] | @tsv"#]);
+    let out = jq(&["-r", r#"(.providers // {}) | to_entries[] | [.key, (.value.settings.baseURL // ""), (.value.env[0] // "")] | @tsv"#]);
     let mut v = Vec::new();
     for line in out.lines() {
         let p: Vec<&str> = line.split('\t').collect();
@@ -267,15 +287,9 @@ fn first_model_id(id: &str) -> Option<String> {
         if pid != id {
             continue;
         }
-        let key = match load_key(&envn) {
-            Some(k) => k,
-            None => return None,
-        };
+        let key = load_key(&envn)?;
         let url = format!("{}/models", base.trim_end_matches('/'));
-        let body = match curl_get(&url, &key) {
-            Some(b) => b,
-            None => return None,
-        };
+        let body = curl_get(&url, &key)?;
         // Only parse if the response is JSON (some providers return HTML).
         if !body.trim_start().starts_with('{') {
             continue;
@@ -312,26 +326,21 @@ fn tui_select(items: Vec<String>) -> Option<String> {
                 f.render_widget(p, f.area());
             })
             .expect("draw failed");
-        match event::read() {
-            Ok(Event::Key(key)) => match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    if selected < items.len() - 1 {
-                        selected += 1;
-                    }
+        if let Ok(Event::Key(key)) = event::read() { match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if selected < items.len() - 1 {
+                    selected += 1;
                 }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    if selected > 0 {
-                        selected -= 1;
-                    }
-                }
-                KeyCode::Enter => break Some(items.into_iter().nth(selected).unwrap()),
-                KeyCode::Esc => break None,
-                _ => {}
-            },
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                selected = selected.saturating_sub(1);
+            }
+            KeyCode::Enter => break Some(items.into_iter().nth(selected).unwrap()),
+            KeyCode::Esc => break None,
             _ => {}
-        }
+        } }
     };
-    let _ = ratatui::restore();
+    ratatui::restore();
     result
 }
 
@@ -371,7 +380,8 @@ fn cmd_add(id: &str) {
         def.base.clone()
     };
     if load_key(def.env).is_none() {
-        let key = prompt_read();
+        print!("{}: ", def.env);
+        let key = prompt_secret();
         store_key(def.env, &key);
     }
     ensure_opencode_config();
@@ -420,7 +430,7 @@ fn cmd_check() {
 }
 
 fn cmd_list() {
-    let out = jq(&["-r", r#".providers | keys[]"#]);
+    let out = jq(&["-r", r#"(.providers // {}) | keys[]"#]);
     print!("{}", out);
 }
 
@@ -467,6 +477,125 @@ fn cmd_monitor(interval: u64) {
     }
 }
 
+fn which(cmd: &str) -> bool {
+    if let Ok(path) = env::var("PATH") {
+        for dir in path.split(':') {
+            if PathBuf::from(dir).join(cmd).exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn install_dir() -> PathBuf {
+    match env::var("KD_AI_INSTALL_DIR") {
+        Ok(d) if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from(home()).join(".local").join("bin"),
+    }
+}
+
+/// Install (copy) the running binary into ~/.local/bin, tighten key-file
+/// permissions, then bind + check providers whose keys are available.
+fn cmd_install() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(config_dir(), std::fs::Permissions::from_mode(0o700));
+        if keys_path().exists() {
+            let _ = std::fs::set_permissions(keys_path(), std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let src = env::current_exe().expect("current exe");
+    let dest = install_dir().join("kd_ai");
+    if let Err(e) = std::fs::create_dir_all(install_dir()) {
+        eprintln!("cannot create {}: {}", install_dir().display(), e);
+        std::process::exit(1);
+    }
+    let same = match (std::fs::canonicalize(&src), std::fs::canonicalize(&dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src == dest,
+    };
+    if same {
+        println!("already installed at {}", dest.display());
+    } else {
+        match std::fs::copy(&src, &dest) {
+            Ok(_) => println!("installed {}", dest.display()),
+            Err(e) => {
+                eprintln!("copy failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    for dep in ["jq", "curl", "opencode"] {
+        println!("  {}: {}", dep, if which(dep) { "found" } else { "NOT FOUND" });
+    }
+    let has_keys = ["felo", "chutes", "google", "groq"].iter().any(|id| {
+        provider_def(id).map(|d| load_key(d.env).is_some()).unwrap_or(false)
+    });
+    if has_keys {
+        cmd_setup();
+        cmd_check();
+    } else {
+        println!("no known provider keys found in {} yet", keys_path().display());
+        println!("add keys there (see keys.env.example), then run: kd_ai setup");
+    }
+    println!("note: OpenCode reads keys from its server environment, e.g.:");
+    println!("  set -a; source ~/.kd_ai/keys.env; set +a; opencode");
+}
+
+/// Diagnose dependencies, key storage, config validity and provider health.
+fn cmd_doctor() {
+    ensure_opencode_config();
+    let mut ok_all = true;
+    let mut check = |label: &str, ok: bool, hint: &str| {
+        println!("[{}] {} {}", if ok { "PASS" } else { "FAIL" }, label, hint);
+        if !ok {
+            ok_all = false;
+        }
+    };
+    check("jq", which("jq"), if which("jq") { "" } else { "(install: sudo pacman -S jq)" });
+    check("curl", which("curl"), "");
+    check("opencode", which("opencode"), if which("opencode") { "" } else { "(not in PATH)" });
+    let keys_exist = keys_path().exists();
+    check("keys file", keys_exist, &format!("({})", keys_path().display()));
+    if keys_exist {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(keys_path()).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+            check("keys file permissions 600", mode == 0o600, &format!("(mode {:o})", mode));
+        }
+        let names: Vec<String> = load_keys_file().into_iter().map(|(k, _)| k).collect();
+        for id in ["felo", "chutes", "google", "groq", "kdx"] {
+            if let Some(def) = provider_def(id) {
+                let has = names.iter().any(|n| n == def.env) || env::var(def.env).is_ok();
+                println!("[{}] key {} ({})", if has { "PASS" } else { "WARN" }, def.env, id);
+            }
+        }
+    }
+    let cfg_ok = {
+        let mut c = Command::new("jq");
+        c.arg("empty").arg(opencode_config_path());
+        c.output().map(|o| o.status.success()).unwrap_or(false)
+    };
+    check("opencode config valid JSON", cfg_ok, &format!("({})", opencode_config_path().display()));
+    let entries = provider_entries();
+    println!("configured providers: {}", if entries.is_empty() { "none (run kd_ai setup)".into() } else { entries.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>().join(", ") });
+    if !entries.is_empty() {
+        cmd_check();
+    }
+    if !ok_all {
+        std::process::exit(1);
+    }
+    println!("doctor: all checks passed");
+}
+
 fn help() {
     println!("kd_ai - manage free AI provider keys and OpenCode bindings");
     println!("commands:");
@@ -478,6 +607,8 @@ fn help() {
     println!("  kd_ai use [id] set active model to <id>/<first model id> (arrow-key menu if omitted)");
     println!("  kd_ai keys      list stored API key env var names");
     println!("  kd_ai monitor [s]  loop: check providers and switch when current fails (default 30s)");
+    println!("  kd_ai install     install binary to ~/.local/bin, then setup + check");
+    println!("  kd_ai doctor      diagnose deps, keys, config and provider health");
 }
 
 fn main() {
@@ -512,6 +643,8 @@ fn main() {
         }
         "keys" => cmd_keys(),
         "setup" => cmd_setup(),
+        "install" => cmd_install(),
+        "doctor" => cmd_doctor(),
         "monitor" => {
             let interval: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(30);
             cmd_monitor(interval);
@@ -530,6 +663,8 @@ fn cmd_menu() {
         "keys".to_string(),
         "monitor".to_string(),
         "setup".to_string(),
+        "install".to_string(),
+        "doctor".to_string(),
     ];
     if let Some(choice) = tui_select(items) {
         match choice.as_str() {
@@ -548,6 +683,8 @@ fn cmd_menu() {
             "keys" => cmd_keys(),
             "monitor" => cmd_monitor(30),
             "setup" => cmd_setup(),
+            "install" => cmd_install(),
+            "doctor" => cmd_doctor(),
             _ => {}
         }
     }

@@ -7,10 +7,21 @@ CLI tool to manage free AI provider API keys and bind them into OpenCode.
 - Provider bindings are written into the OpenCode global config
   `~/.config/opencode/opencode.json(c)` (merged with `jq`).
 
+## Install
+
+```sh
+./install.sh            # build + install to ~/.local/bin/kd_ai, then setup + check
+./install.sh --uninstall
+```
+
+Requires `cargo`, `jq`, `curl`. Overrides: `KD_AI_INSTALL_DIR=/path ./install.sh`.
+The installer creates `~/.kd_ai/keys.env` (mode 600) from `keys.env.example`
+if missing, and never overwrites existing keys.
+
 ## Commands
 
 - `kd_ai` (no args) — open a menu (arrow-key selectable): add, check, list,
-  use, keys, monitor, setup.
+  use, keys, monitor, setup, install, doctor.
 - `kd_ai add [id]` — add a provider (ids: `felo`, `chutes`, `google`, `groq`,
   `kdx`). Without an id an arrow-key menu of the known ids is shown.
   Known providers get a default base URL. For `kdx` a base URL is prompted.
@@ -27,6 +38,11 @@ CLI tool to manage free AI provider API keys and bind them into OpenCode.
 - `kd_ai monitor [seconds]` — loop: check all providers, and when the
   currently active provider fails, switch to the first healthy one
   (default interval 30s).
+- `kd_ai install` — copy the running binary to `~/.local/bin/kd_ai`
+  (or `$KD_AI_INSTALL_DIR`), tighten key-file permissions, then setup + check.
+- `kd_ai doctor` — diagnose: `jq`/`curl`/`opencode` presence, keys file
+  (presence + 600 permissions + which keys found), OpenCode config JSON
+  validity, configured providers and their health. Exits non-zero on FAIL.
 
 ## TUI usage
 
@@ -51,11 +67,15 @@ OpenRouter works through its native provider (`OPENROUTER_API_KEY` env var).
 
 ## Quick start
 
-1. Put your API keys in `~/.kd_ai/keys.env` (or export the env vars):
+1. Install: `./install.sh` (see above), or put keys manually:
    ```sh
-   CHUTES_API_KEY=... GOOGLE_API_KEY=... KDX_API_KEY=...
+   cp keys.env.example ~/.kd_ai/keys.env   # then fill in your keys
    ```
 2. Run `kd_ai setup` to bind every known provider whose key is available.
-3. Run `kd_ai check` to verify the providers.
+3. Run `kd_ai check` (or `kd_ai doctor`) to verify the providers.
 4. Run `kd_ai` (or `kd_ai use`) to pick a provider/model via the menu.
 5. Run `kd_ai monitor 30` in the background to auto-switch when a provider fails.
+
+Note: OpenCode reads keys from its server environment — start it with
+`set -a; source ~/.kd_ai/keys.env; set +a; opencode` (or export the vars in
+your shell profile).
