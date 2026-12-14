@@ -155,12 +155,93 @@ fn provider_def(id: &str) -> Option<Def> {
             pkg: "@opencode/ai/providers/openrouter".to_string(),
             env: "OPENROUTER_API_KEY",
         }),
+        "cerebras" => Some(Def {
+            base: "https://api.cerebras.ai/v1".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            env: "CEREBRAS_API_KEY",
+        }),
+        "mistral" => Some(Def {
+            base: "https://api.mistral.ai/v1".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            env: "MISTRAL_API_KEY",
+        }),
+        "nvidia" => Some(Def {
+            base: "https://integrate.api.nvidia.com/v1".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            env: "NVIDIA_API_KEY",
+        }),
+        "sambanova" => Some(Def {
+            base: "https://api.sambanova.ai/v1".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            env: "SAMBANOVA_API_KEY",
+        }),
+        "huggingface" => Some(Def {
+            base: "https://router.huggingface.co/v1".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            env: "HF_TOKEN",
+        }),
+        "cloudflare" => Some(Def {
+            base: "https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/v1".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            env: "CF_API_TOKEN",
+        }),
+        "pollinations" => Some(Def {
+            base: "https://text.pollinations.ai/openai".to_string(),
+            pkg: "@opencode/ai/providers/openai-compatible".to_string(),
+            env: "",
+        }),
         "kdx" => Some(Def {
             base: String::new(),
             pkg: "@opencode/ai/providers/openai-compatible".to_string(),
             env: "KDX_API_KEY",
         }),
         _ => None,
+    }
+}
+
+// ---------- provider signup guides ----------
+
+struct Guide {
+    signup: &'static str,
+    steps: &'static str,
+}
+
+fn provider_guide(id: &str) -> Option<Guide> {
+    let g = match id {
+        "felo" => Guide { signup: "https://openapi.felo.ai", steps: "Sign in, open API settings, create a key. Put it in FELOTOKEN." },
+        "chutes" => Guide { signup: "https://chutes.ai/account/access/", steps: "Sign up, open Access, create an API key (CHUTES_API_KEY)." },
+        "google" => Guide { signup: "https://aistudio.google.com/app/apikey", steps: "AI Studio: Create API key (GOOGLE_API_KEY). Free tier, no card." },
+        "groq" => Guide { signup: "https://console.groq.com/keys", steps: "Groq Console: API Keys, create key (GROQ_API_KEY). Free tier, no card." },
+        "openrouter" => Guide { signup: "https://openrouter.ai/settings/keys", steps: "Sign up (:free models need no card), create key (OPENROUTER_API_KEY)." },
+        "cerebras" => Guide { signup: "https://cloud.cerebras.ai", steps: "Sign up, API Keys, create key (CEREBRAS_API_KEY). Fast free inference." },
+        "mistral" => Guide { signup: "https://console.mistral.ai/api-keys", steps: "Create workspace, free/Experiment tier, create key (MISTRAL_API_KEY)." },
+        "nvidia" => Guide { signup: "https://build.nvidia.com/settings/api-keys", steps: "NGC account (free), Generate API Key (NVIDIA_API_KEY)." },
+        "sambanova" => Guide { signup: "https://cloud.sambanova.ai/apis", steps: "Sign up, API keys section, create key (SAMBANOVA_API_KEY)." },
+        "huggingface" => Guide { signup: "https://huggingface.co/settings/tokens", steps: "Create a token with Inference permission (HF_TOKEN)." },
+        "cloudflare" => Guide { signup: "https://dash.cloudflare.com/profile/api-tokens", steps: "Create token with Workers AI permission (CF_API_TOKEN); also set CF_ACCOUNT_ID from any account URL in the dashboard." },
+        "pollinations" => Guide { signup: "(none)", steps: "Free anonymous API — no sign-up, no key needed." },
+        "kdx" => Guide { signup: "(your own kdx service)", steps: "Set KDX_API_KEY and provide the base URL when adding." },
+        _ => return None,
+    };
+    Some(g)
+}
+
+fn cmd_guide(id: Option<&str>) {
+    let ids: Vec<String> = match id {
+        Some(i) => vec![i.to_string()],
+        None => known_provider_ids(),
+    };
+    for pid in &ids {
+        match (provider_def(pid), provider_guide(pid)) {
+            (Some(d), Some(g)) => {
+                println!("== {} ==", pid);
+                println!("  base:   {}", if d.base.is_empty() { "(prompted)" } else { &d.base });
+                println!("  env:    {}", if d.env.is_empty() { "(no key needed)" } else { d.env });
+                println!("  signup: {}", g.signup);
+                println!("  steps:  {}", g.steps);
+            }
+            _ => eprintln!("unknown provider: {}", pid),
+        }
     }
 }
 
@@ -216,7 +297,11 @@ fn curl_status(url: &str, headers: &[(&str, String)]) -> u16 {
 /// GET a URL with the provider's key and return the response body.
 fn curl_get(url: &str, key: &str) -> Option<String> {
     let mut cmd = Command::new("curl");
-    cmd.arg("-s").arg("-m").arg("10").arg("-H").arg(format!("Authorization: Bearer {}", key)).arg(url);
+    cmd.arg("-s").arg("-m").arg("10");
+    if !key.is_empty() {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {}", key));
+    }
+    cmd.arg(url);
     let out = run(&mut cmd);
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     if s.trim().is_empty() {
@@ -269,13 +354,25 @@ fn check_provider(id: &str) -> bool {
         if pid != id {
             continue;
         }
-        let key = match load_key(&envn) {
-            Some(k) => k,
-            None => return false,
+        let key = if envn.is_empty() {
+            String::new()
+        } else {
+            match load_key(&envn) {
+                Some(k) => k,
+                None => return false,
+            }
         };
-        let url = format!("{}/models", base.trim_end_matches('/'));
-        let bearer = [("Authorization", format!("Bearer {}", key))];
-        let apikey = [("x-api-key", key.clone())];
+        let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
+        let bearer: Vec<(&str, String)> = if key.is_empty() {
+            Vec::new()
+        } else {
+            vec![("Authorization", format!("Bearer {}", key))]
+        };
+        let apikey: Vec<(&str, String)> = if key.is_empty() {
+            Vec::new()
+        } else {
+            vec![("x-api-key", key.clone())]
+        };
         // Fast path: HEAD (avoids downloading large model lists).
         let hs = curl_status_method(&url, &bearer, true);
         if hs / 100 == 2 {
@@ -324,6 +421,30 @@ fn collect_statuses() -> Vec<(String, bool)> {
     })
 }
 
+/// Replace ${VAR} placeholders using stored keys / environment.
+fn sub_env(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        match after.find('}') {
+            Some(j) => {
+                let name = &after[..j];
+                let val = load_key(name).unwrap_or_default();
+                out.push_str(&val);
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// First model id advertised by a provider's /models endpoint.
 fn first_model_id(id: &str) -> Option<String> {
     for (pid, base, envn) in provider_entries() {
@@ -331,7 +452,7 @@ fn first_model_id(id: &str) -> Option<String> {
             continue;
         }
         let key = load_key(&envn)?;
-        let url = format!("{}/models", base.trim_end_matches('/'));
+        let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
         let body = curl_get(&url, &key)?;
         // Only parse if the response is JSON (some providers return HTML).
         if !body.trim_start().starts_with('{') {
@@ -352,11 +473,15 @@ fn fetch_models(id: &str) -> Vec<String> {
         if pid != id {
             continue;
         }
-        let key = match load_key(&envn) {
-            Some(k) => k,
-            None => return Vec::new(),
+        let key = if envn.is_empty() {
+            String::new()
+        } else {
+            match load_key(&envn) {
+                Some(k) => k,
+                None => return Vec::new(),
+            }
         };
-        let url = format!("{}/models", base.trim_end_matches('/'));
+        let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
         let body = match curl_get(&url, &key) {
             Some(b) => b,
             None => return Vec::new(),
@@ -366,6 +491,74 @@ fn fetch_models(id: &str) -> Vec<String> {
         }
         let out = jq_stdin(r#".data[]?.id // empty"#, &body);
         return out.lines().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
+    Vec::new()
+}
+
+#[derive(Clone, Default)]
+struct ModelInfo {
+    id: String,
+    context: Option<u64>,
+    max_out: Option<u64>,
+    price_in: String,
+    price_out: String,
+    owned_by: String,
+}
+
+fn fmt_num(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Model ids + whatever details the provider reports (context, limits, price).
+fn fetch_model_details(id: &str) -> Vec<ModelInfo> {
+    for (pid, base, envn) in provider_entries() {
+        if pid != id {
+            continue;
+        }
+        let key = if envn.is_empty() {
+            String::new()
+        } else {
+            match load_key(&envn) {
+                Some(k) => k,
+                None => return Vec::new(),
+            }
+        };
+        let url = sub_env(&format!("{}/models", base.trim_end_matches('/')));
+        let body = match curl_get(&url, &key) {
+            Some(b) => b,
+            None => return Vec::new(),
+        };
+        if !body.trim_start().starts_with('{') {
+            return Vec::new();
+        }
+        let filter = r#".data[]? | [(.id // ""), (.context_length // .context_window // ""), (.max_completion_tokens // ""), (.pricing.prompt // .price.input.usd // ""), (.pricing.completion // .price.output.usd // ""), (.owned_by // "")] | @tsv"#;
+        let out = jq_stdin(filter, &body);
+        let mut v = Vec::new();
+        for line in out.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            let get = |i: usize| f.get(i).copied().unwrap_or("").trim().to_string();
+            let mid = get(0);
+            if mid.is_empty() {
+                continue;
+            }
+            v.push(ModelInfo {
+                id: mid,
+                context: get(1).parse().ok(),
+                max_out: get(2).parse().ok(),
+                price_in: get(3),
+                price_out: get(4),
+                owned_by: get(5),
+            });
+        }
+        return v;
     }
     Vec::new()
 }
@@ -401,12 +594,6 @@ fn openrouter_usage() -> Option<(String, Option<f64>)> {
     }
 }
 
-fn progress_bar(frac: f64, width: usize) -> String {
-    let f = frac.clamp(0.0, 1.0);
-    let filled = (f * width as f64).round() as usize;
-    let filled = filled.min(width);
-    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
-}
 
 // ---------- TUI dashboard ----------
 
@@ -457,8 +644,11 @@ fn refresh_dashboard_data() -> DashData {
 fn tui_run(initial: Screen) -> DashAction {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind};
     use ratatui::layout::{Constraint, Direction, Layout};
-    use ratatui::style::{Modifier, Style};
-    use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::widgets::{
+        Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Tabs, Wrap,
+    };
 
     let main_items: Vec<String> = [
         "Use provider / choose model…",
@@ -478,7 +668,7 @@ fn tui_run(initial: Screen) -> DashAction {
     let mut sel_prov: usize = 0;
     let mut sel_model: usize = 0;
     let mut sel_add: usize = 0;
-    let mut models_cache: Vec<String> = Vec::new();
+    let mut models_cache: Vec<ModelInfo> = Vec::new();
     let mut filter = String::new();
     let mut filtering = false;
     let mut cur_model = "…".to_string();
@@ -510,54 +700,142 @@ fn tui_run(initial: Screen) -> DashAction {
     let action = loop {
         terminal
             .draw(|f| {
+                let show_details = matches!(screen, Screen::Models(_) | Screen::Add);
+                let gauge_frac: Option<f64> = if matches!(screen, Screen::Main) {
+                    match &or_usage {
+                        Some((_, Some(fr))) => Some(*fr),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let mut constraints = vec![
+                    Constraint::Length(1),
+                    Constraint::Length(13),
+                    Constraint::Min(0),
+                ];
+                if gauge_frac.is_some() {
+                    constraints.push(Constraint::Length(3));
+                }
+                if show_details {
+                    constraints.push(Constraint::Length(5));
+                }
+                constraints.push(Constraint::Length(1));
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(13),
-                        Constraint::Min(0),
-                        Constraint::Length(1),
-                    ])
+                    .constraints(constraints)
                     .split(f.area());
+                let mut idx = 0usize;
+                let tabs_a = chunks[idx];
+                idx += 1;
+                let header_a = chunks[idx];
+                idx += 1;
+                let list_a = chunks[idx];
+                idx += 1;
+                let gauge_a = if gauge_frac.is_some() {
+                    let a = chunks[idx];
+                    idx += 1;
+                    Some(a)
+                } else {
+                    None
+                };
+                let details_a = if show_details {
+                    let a = chunks[idx];
+                    idx += 1;
+                    Some(a)
+                } else {
+                    None
+                };
+                let footer_a = chunks[idx];
+
+                // ----- tabs -----
+                let tab_sel = match &screen {
+                    Screen::Main => 0,
+                    Screen::Providers => 1,
+                    Screen::Models(_) => 2,
+                    Screen::Add => 3,
+                };
+                let tabs = Tabs::new(vec!["Dashboard", "Providers", "Models", "Add provider"])
+                    .select(tab_sel)
+                    .highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+                    .divider(" │ ");
+                f.render_widget(tabs, tabs_a);
 
                 // ----- header -----
-                let mut header = String::from("kd_ai — free AI providers for OpenCode\n");
-                header.push_str(&format!("current model: {}\n\n", cur_model));
+                use ratatui::text::{Line, Span};
+                let gray = Style::default().fg(Color::Gray);
+                let cyan_b = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                let mut lines: Vec<Line> = Vec::new();
                 match &screen {
                     Screen::Models(pid) => {
-                        let n = models_cache.len();
-                        header.push_str(&format!("provider: {}\n", pid));
-                        header.push_str(&format!("models: {} (/)", n));
+                        lines.push(Line::from(vec![
+                            Span::styled("provider: ", gray),
+                            Span::styled(pid.clone(), cyan_b),
+                        ]));
+                        lines.push(Line::from(Span::styled(
+                            format!("models: {}  (press / to filter)", models_cache.len()),
+                            gray,
+                        )));
                         if !filter.is_empty() {
-                            header.push_str(&format!("  filter: \"{}\"", filter));
+                            lines.push(Line::from(vec![
+                                Span::styled("filter: ", gray),
+                                Span::styled(
+                                    format!("\"{}\"", filter),
+                                    Style::default().fg(Color::Yellow),
+                                ),
+                            ]));
                         }
                         if filtering {
-                            header.push_str("  [typing filter — Enter done, Esc clear]");
+                            lines.push(Line::from(Span::styled(
+                                "typing filter — Enter done, Esc clear",
+                                Style::default().fg(Color::Yellow),
+                            )));
                         }
-                        header.push('\n');
                     }
                     _ => {
+                        lines.push(Line::from(vec![
+                            Span::styled("kd_ai", cyan_b),
+                            Span::styled(" — free AI providers for OpenCode", gray),
+                        ]));
+                        lines.push(Line::from(vec![
+                            Span::styled("current model: ", gray),
+                            Span::styled(
+                                cur_model.clone(),
+                                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                        lines.push(Line::from(""));
                         if !data_loaded {
-                            header.push_str("checking providers… (loading status + limits)\n");
+                            lines.push(Line::from(Span::styled(
+                                "checking providers… (loading status + limits)",
+                                Style::default().fg(Color::Yellow),
+                            )));
                         } else if statuses.is_empty() {
-                            header.push_str("providers: none configured (Add provider…)\n");
+                            lines.push(Line::from(Span::styled(
+                                "providers: none configured (Add provider…)",
+                                gray,
+                            )));
                         } else {
                             for (id, ok) in &statuses {
-                                header.push_str(&format!(
-                                    "  {} {}\n",
-                                    id,
-                                    if *ok { "[OK]     available" } else { "[FAIL]   unavailable" }
-                                ));
+                                let (sym, style, note) = if *ok {
+                                    ("● [OK]", Style::default().fg(Color::Green), "available")
+                                } else {
+                                    ("● [FAIL]", Style::default().fg(Color::Red), "unavailable")
+                                };
+                                lines.push(Line::from(vec![
+                                    Span::raw("  "),
+                                    Span::styled(id.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                                    Span::raw(" "),
+                                    Span::styled(sym, style.add_modifier(Modifier::BOLD)),
+                                    Span::styled(format!("  {}", note), gray),
+                                ]));
                             }
                         }
-                        if let Some((line, frac)) = &or_usage {
-                            header.push_str(&format!("openrouter usage: {}\n", line));
-                            if let Some(fr) = frac {
-                                header.push_str(&format!(
-                                    "  [{}] {:.0}%\n",
-                                    progress_bar(*fr, 30),
-                                    fr * 100.0
-                                ));
-                            }
+                        if let Some((line, _)) = &or_usage {
+                            lines.push(Line::from(vec![
+                                Span::styled("openrouter usage: ", gray),
+                                Span::styled(line.clone(), Style::default().fg(Color::Yellow)),
+                            ]));
                         }
                     }
                 }
@@ -567,8 +845,11 @@ fn tui_run(initial: Screen) -> DashAction {
                     Screen::Models(pid) => pid.as_str(),
                     Screen::Add => " add provider ",
                 };
-                let block = Block::default().borders(Borders::ALL).title(title.to_string());
-                f.render_widget(Paragraph::new(header).block(block), chunks[0]);
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(title.to_string())
+                    .border_style(Style::default().fg(Color::Cyan));
+                f.render_widget(Paragraph::new(lines).block(block), header_a);
 
                 // ----- list -----
                 let (items, sel): (Vec<String>, usize) = match &screen {
@@ -592,8 +873,11 @@ fn tui_run(initial: Screen) -> DashAction {
                         let flt = filter.to_lowercase();
                         let v: Vec<String> = models_cache
                             .iter()
-                            .filter(|m| flt.is_empty() || m.to_lowercase().contains(&flt))
-                            .cloned()
+                            .filter(|m| flt.is_empty() || m.id.to_lowercase().contains(&flt))
+                            .map(|m| match m.context {
+                                Some(c) => format!("{}  ({} ctx)", m.id, fmt_num(c)),
+                                None => m.id.clone(),
+                            })
                             .collect();
                         if v.is_empty() {
                             (vec!["(no models)".to_string()], 0)
@@ -628,8 +912,112 @@ fn tui_run(initial: Screen) -> DashAction {
                 )
                 .block(Block::default().borders(Borders::ALL))
                 .highlight_symbol("› ")
-                .highlight_style(Style::default().add_modifier(Modifier::BOLD));
-                f.render_stateful_widget(list, chunks[1], &mut state);
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
+                f.render_stateful_widget(list, list_a, &mut state);
+                if items.len() > list_a.height as usize && list_a.height > 0 {
+                    let mut sb_state = ScrollbarState::new(items.len())
+                        .position(sel.min(items.len() - 1));
+                    f.render_stateful_widget(
+                        Scrollbar::new(ScrollbarOrientation::VerticalRight),
+                        list_a,
+                        &mut sb_state,
+                    );
+                }
+
+                // ----- gauge (openrouter limit progress) -----
+                if let (Some(area), Some(fr)) = (gauge_a, gauge_frac) {
+                    let pct = (fr * 100.0).round() as u16;
+                    let label = match &or_usage {
+                        Some((l, _)) => format!("{:.0}%  {}", fr * 100.0, l),
+                        None => format!("{:.0}%", fr * 100.0),
+                    };
+                    let g = Gauge::default()
+                        .percent(pct.min(100))
+                        .label(label)
+                        .gauge_style(Style::default().fg(Color::Green).bg(Color::Gray))
+                        .block(Block::default().borders(Borders::ALL).title(" openrouter limits "));
+                    f.render_widget(g, area);
+                }
+
+                // ----- details pane (model info / provider guide) -----
+                if let Some(area) = details_a {
+                    let text: Vec<Line> = match &screen {
+                        Screen::Models(_) => {
+                            let flt = filter.to_lowercase();
+                            let filtered: Vec<&ModelInfo> = models_cache
+                                .iter()
+                                .filter(|m| flt.is_empty() || m.id.to_lowercase().contains(&flt))
+                                .collect();
+                            let pick = if filtered.is_empty() {
+                                None
+                            } else {
+                                filtered.get(sel_model.min(filtered.len() - 1)).copied()
+                            };
+                            match pick {
+                                Some(m) => {
+                                    let mut v = vec![Line::from(vec![
+                                        Span::styled("model: ", gray),
+                                        Span::styled(m.id.clone(), cyan_b),
+                                    ])];
+                                    v.push(Line::from(format!(
+                                        "context: {}   max output: {}",
+                                        m.context.map(fmt_num).unwrap_or_else(|| "?".to_string()),
+                                        m.max_out.map(fmt_num).unwrap_or_else(|| "?".to_string())
+                                    )));
+                                    if !m.price_in.is_empty() || !m.price_out.is_empty() {
+                                        v.push(Line::from(format!(
+                                            "price (as reported): in {}  out {}",
+                                            if m.price_in.is_empty() { "-" } else { &m.price_in },
+                                            if m.price_out.is_empty() { "-" } else { &m.price_out }
+                                        )));
+                                    }
+                                    if !m.owned_by.is_empty() {
+                                        v.push(Line::from(format!("owned by: {}", m.owned_by)));
+                                    }
+                                    v
+                                }
+                                None => vec![Line::from("no model selected")],
+                            }
+                        }
+                        Screen::Add => {
+                            let ids = known_provider_ids();
+                            match ids
+                                .get(sel_add)
+                                .and_then(|id| provider_guide(id).map(|g| (id.clone(), g)))
+                            {
+                                Some((id, g)) => {
+                                    let d = provider_def(&id);
+                                    vec![
+                                        Line::from(vec![
+                                            Span::styled("guide: ", gray),
+                                            Span::styled(id.clone(), cyan_b),
+                                        ]),
+                                        Line::from(format!("signup: {}", g.signup)),
+                                        Line::from(g.steps.to_string()),
+                                        Line::from(format!(
+                                            "env: {}   base: {}",
+                                            d.as_ref()
+                                                .map(|x| if x.env.is_empty() { "(no key needed)" } else { x.env })
+                                                .unwrap_or("?"),
+                                            d.as_ref().map(|x| x.base.clone()).unwrap_or_default()
+                                        )),
+                                    ]
+                                }
+                                None => vec![Line::from("")],
+                            }
+                        }
+                        _ => vec![Line::from("")],
+                    };
+                    let p = Paragraph::new(text)
+                        .block(Block::default().borders(Borders::ALL).title(" details "))
+                        .wrap(Wrap { trim: false });
+                    f.render_widget(p, area);
+                }
 
                 // ----- footer -----
                 let footer = match &screen {
@@ -639,7 +1027,7 @@ fn tui_run(initial: Screen) -> DashAction {
                     _ => "↑/k up • ↓/j down • PgUp/PgDn • Enter select • Esc back • q quit"
                         .to_string(),
                 };
-                f.render_widget(Paragraph::new(footer), chunks[2]);
+                f.render_widget(Paragraph::new(footer), footer_a);
             })
             .expect("draw failed");
 
@@ -717,7 +1105,7 @@ fn tui_run(initial: Screen) -> DashAction {
                 KeyCode::PageUp => sel_prov = sel_prov.saturating_sub(10),
                 KeyCode::Enter => {
                     if let Some((id, _)) = statuses.get(sel_prov).cloned() {
-                        models_cache = fetch_models(&id);
+                        models_cache = fetch_model_details(&id);
                         filter.clear();
                         sel_model = 0;
                         screen = Screen::Models(id);
@@ -727,9 +1115,9 @@ fn tui_run(initial: Screen) -> DashAction {
             },
             Screen::Models(pid) => {
                 let flt = filter.to_lowercase();
-                let filtered: Vec<String> = models_cache
+                let filtered: Vec<ModelInfo> = models_cache
                     .iter()
-                    .filter(|m| flt.is_empty() || m.to_lowercase().contains(&flt))
+                    .filter(|m| flt.is_empty() || m.id.to_lowercase().contains(&flt))
                     .cloned()
                     .collect();
                 match key.code {
@@ -757,7 +1145,7 @@ fn tui_run(initial: Screen) -> DashAction {
                     }
                     KeyCode::Enter => {
                         if let Some(mid) = filtered.get(sel_model).cloned() {
-                            cur_model = set_model(pid, &mid);
+                            cur_model = set_model(pid, &mid.id);
                             screen = Screen::Main;
                         }
                     }
@@ -807,7 +1195,7 @@ fn cmd_dashboard(initial: Screen) {
 }
 
 fn known_provider_ids() -> Vec<String> {
-    ["felo", "chutes", "google", "groq", "openrouter", "kdx"]
+    ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -820,7 +1208,7 @@ fn cmd_add(id: &str) {
         Some(d) => d,
         None => {
             eprintln!("unknown provider: {}", id);
-            eprintln!("known providers: felo chutes google groq openrouter kdx");
+            eprintln!("known providers: felo chutes google groq openrouter cerebras mistral nvidia sambanova huggingface cloudflare pollinations kdx");
             std::process::exit(1);
         }
     };
@@ -834,7 +1222,7 @@ fn cmd_add(id: &str) {
     } else {
         def.base.clone()
     };
-    if load_key(def.env).is_none() {
+    if !def.env.is_empty() && load_key(def.env).is_none() {
         print!("{}: ", def.env);
         let key = prompt_secret();
         store_key(def.env, &key);
@@ -855,10 +1243,10 @@ fn cmd_add(id: &str) {
 
 /// Add every known provider whose API key is already available.
 fn cmd_setup() {
-    let ids = ["felo", "chutes", "google", "groq", "openrouter", "kdx"];
+    let ids = ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"];
     for id in ids {
         if let Some(def) = provider_def(id) {
-            if !def.base.is_empty() && load_key(def.env).is_some() {
+            if !def.base.is_empty() && (def.env.is_empty() || load_key(def.env).is_some()) {
                 cmd_add(id);
             }
         }
@@ -1024,7 +1412,7 @@ fn cmd_install() {
     for dep in ["jq", "curl", "opencode"] {
         println!("  {}: {}", dep, if which(dep) { "found" } else { "NOT FOUND" });
     }
-    let has_keys = ["felo", "chutes", "google", "groq", "openrouter"].iter().any(|id| {
+    let has_keys = ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare"].iter().any(|id| {
         provider_def(id).map(|d| load_key(d.env).is_some()).unwrap_or(false)
     });
     if has_keys {
@@ -1061,10 +1449,14 @@ fn cmd_doctor() -> bool {
             check("keys file permissions 600", mode == 0o600, &format!("(mode {:o})", mode));
         }
         let names: Vec<String> = load_keys_file().into_iter().map(|(k, _)| k).collect();
-        for id in ["felo", "chutes", "google", "groq", "openrouter", "kdx"] {
+        for id in ["felo", "chutes", "google", "groq", "openrouter", "cerebras", "mistral", "nvidia", "sambanova", "huggingface", "cloudflare", "pollinations", "kdx"] {
             if let Some(def) = provider_def(id) {
-                let has = names.iter().any(|n| n == def.env) || env::var(def.env).is_ok();
-                println!("[{}] key {} ({})", if has { "PASS" } else { "WARN" }, def.env, id);
+                if def.env.is_empty() {
+                    println!("[PASS] key (none needed) ({})", id);
+                } else {
+                    let has = names.iter().any(|n| n == def.env) || env::var(def.env).is_ok();
+                    println!("[{}] key {} ({})", if has { "PASS" } else { "WARN" }, def.env, id);
+                }
             }
         }
     }
@@ -1089,13 +1481,14 @@ fn help() {
     println!("kd_ai - manage free AI provider keys and OpenCode bindings");
     println!("commands:");
     println!("  kd_ai             open the dashboard (status, limits, menus)");
-    println!("  kd_ai add [id]   add provider (ids: felo chutes google groq openrouter kdx)");
+    println!("  kd_ai add [id]   add provider (ids: felo chutes google groq openrouter cerebras mistral nvidia sambanova huggingface cloudflare pollinations kdx)");
     println!("  kd_ai setup      add all known providers whose keys are available");
     println!("  kd_ai check      test each configured provider");
     println!("  kd_ai list       list configured providers");
     println!("  kd_ai models [id] list models (all providers, or one provider)");
     println!("  kd_ai use [id] [model]  pick provider + model in the dashboard, or set directly");
     println!("  kd_ai keys       list stored API key env var names");
+    println!("  kd_ai guide [id] show free signup links + steps to get API keys");
     println!("  kd_ai monitor [s] loop: check providers and switch when current fails (default 30s)");
     println!("  kd_ai install    install binary to ~/.local/bin, then setup + check");
     println!("  kd_ai doctor     diagnose deps, keys, config and provider health");
@@ -1132,6 +1525,7 @@ fn main() {
             }
         }
         "keys" => cmd_keys(),
+        "guide" => cmd_guide(args.get(2).map(|s| s.as_str())),
         "setup" => cmd_setup(),
         "install" => cmd_install(),
         "doctor" => {

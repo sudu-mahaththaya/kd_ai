@@ -23,7 +23,7 @@ if missing, and never overwrites existing keys.
 - `kd_ai` (no args) — open the **dashboard**: current model, per-provider
   status (OK/FAIL), OpenRouter usage/limits, and menus for choosing a
   provider + model, adding providers, check/doctor/install/monitor.
-- `kd_ai add [id]` — add a provider (ids: `felo`, `chutes`, `google`, `groq`, `openrouter`, `kdx`). Without an id the dashboard add screen is shown.
+- `kd_ai add [id]` — add a provider (ids: `felo`, `chutes`, `google`, `groq`, `openrouter`, `cerebras`, `mistral`, `nvidia`, `sambanova`, `huggingface`, `cloudflare`, `pollinations`, `kdx`). Without an id the dashboard add screen is shown.
   Known providers get a default base URL. For `kdx` a base URL is prompted.
   The API key is read from the env var (e.g. `CHUTES_API_KEY`), from
   `~/.kd_ai/keys.env`, or prompted.
@@ -36,6 +36,8 @@ if missing, and never overwrites existing keys.
   Without an id it opens the dashboard model picker.
 - `kd_ai models [id]` — list models per provider, or all models of one provider.
 - `kd_ai keys` — list stored key env var names.
+- `kd_ai guide [id]` — print free signup links + steps for getting API keys
+  (all providers, or one).
 - `kd_ai monitor [seconds]` — loop: check all providers, and when the
   currently active provider fails, switch to the first healthy one
   (default interval 30s).
@@ -49,10 +51,15 @@ if missing, and never overwrites existing keys.
 
 Just run `kd_ai`. The dashboard loads in the background and shows:
 
+- a tab bar (Dashboard / Providers / Models / Add provider)
 - current active model
-- each configured provider with `[OK]` / `[FAIL]` availability
+- each configured provider with a green/red `[OK]` / `[FAIL]` availability dot
 - OpenRouter usage and limits (from `/auth/key` + `/credits`): spent amount,
-  progress bar when a cap exists, or "free tier • no spending limit"
+  a gauge progress bar when a cap exists, or "free tier • no spending limit"
+- in the model list: a details pane for the highlighted model (context
+  window, max output, reported price, owner — whatever the provider exposes)
+- in Add provider: a guide pane with the free signup link + steps + env var
+  for the highlighted provider (also via `kd_ai guide`)
 
 Keys:
 
@@ -70,11 +77,22 @@ Keys:
 | google  | `https://generativelanguage.googleapis.com/v1beta/openai` | `@opencode/ai/providers/openai-compatible` | `GOOGLE_API_KEY`|
 | groq    | `https://api.groq.com/openai/v1`           | `@opencode/ai/providers/openai-compatible`     | `GROQ_API_KEY` |
 | openrouter | `https://openrouter.ai/api/v1`          | `@opencode/ai/providers/openrouter`            | `OPENROUTER_API_KEY` |
+| cerebras  | `https://api.cerebras.ai/v1`               | `@opencode/ai/providers/openai-compatible`          | `CEREBRAS_API_KEY`   |
+| mistral   | `https://api.mistral.ai/v1`                | `@opencode/ai/providers/openai-compatible`          | `MISTRAL_API_KEY`    |
+| nvidia    | `https://integrate.api.nvidia.com/v1`      | `@opencode/ai/providers/openai-compatible`          | `NVIDIA_API_KEY`     |
+| sambanova | `https://api.sambanova.ai/v1`              | `@opencode/ai/providers/openai-compatible`          | `SAMBANOVA_API_KEY`  |
+| huggingface | `https://router.huggingface.co/v1`       | `@opencode/ai/providers/openai-compatible`          | `HF_TOKEN`           |
+| cloudflare | `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/v1` | `@opencode/ai/providers/openai-compatible` | `CF_API_TOKEN` (+ `CF_ACCOUNT_ID`) |
+| pollinations | `https://text.pollinations.ai/openai`   | `@opencode/ai/providers/openai-compatible`          | *(none — free, no key)* |
 | kdx     | *(prompted)*                               | `@opencode/ai/providers/openai-compatible`     | `KDX_API_KEY`  |
 
 Notes on limits: OpenRouter reports real usage/limits (shown in the
-dashboard). Other providers do not expose a simple usage endpoint, so kd_ai
-shows live availability + model lists for them and counts nothing locally.
+dashboard gauge). Other providers do not expose a simple usage endpoint, so
+kd_ai shows live availability + model lists/details for them.
+
+Getting free keys: run `kd_ai guide` (or open Add provider in the dashboard)
+for signup links and steps per provider. Most listed providers offer a free
+tier with no credit card; Pollinations needs no key at all.
 
 ## Quick start
 
