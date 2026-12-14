@@ -136,6 +136,23 @@ fn opencode_cfg_paths() -> Vec<PathBuf> {
     v
 }
 
+/// Persisted UI zoom factor (bigger text = bigger click targets).
+fn load_zoom() -> f32 {
+    std::fs::read_to_string(PathBuf::from(home()).join(".kd_ai").join("zoom.txt"))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|z| z.clamp(0.8, 1.6))
+        .unwrap_or(1.0)
+}
+
+fn save_zoom(z: f32) {
+    let path = PathBuf::from(home()).join(".kd_ai").join("zoom.txt");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, format!("{:.2}\n", z));
+}
+
 fn load_keys() -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Ok(content) = std::fs::read_to_string(keys_path()) {
@@ -940,6 +957,7 @@ struct KdApp {
     show_key: bool,
     copied_at: Option<std::time::Instant>,
     test_pending: Option<String>,
+    zoom: f32,
     easy_running: bool,
     easy_summary: Option<String>,
     all_providers: bool,
@@ -972,6 +990,7 @@ impl Default for KdApp {
             show_key: false,
             copied_at: None,
             test_pending: None,
+            zoom: load_zoom(),
             easy_running: false,
             easy_summary: None,
             all_providers: false,
@@ -1201,6 +1220,7 @@ impl eframe::App for KdApp {
             setup_fonts(ctx);
             self.fonts_set = true;
         }
+        ctx.set_zoom_factor(self.zoom);
         // drain background results
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -1335,16 +1355,26 @@ impl eframe::App for KdApp {
                         });
                     clicked
                 };
-                let right_group = |ui: &mut Ui, current: &str| -> (bool, bool, bool) {
+                let right_group = |ui: &mut Ui, current: &str| -> (bool, bool, bool, i32) {
                     let mut refresh = false;
                     let mut copied = false;
                     let mut update = false;
+                    let mut zoom_delta: i32 = 0;
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill_secondary(ui, "⟳ Refresh") {
                             refresh = true;
                         }
                         if pill_secondary(ui, "Update") {
                             update = true;
+                        }
+                        // text-size zoom (bigger text = bigger click targets)
+                        if avail >= 900.0 {
+                            if pill_secondary(ui, "A+") {
+                                zoom_delta = 1;
+                            }
+                            if pill_secondary(ui, "A−") {
+                                zoom_delta = -1;
+                            }
                         }
                         // phone widths: hide the model chip (it crowds out
                         // the title; the active model is on the Home hero)
@@ -1359,7 +1389,7 @@ impl eframe::App for KdApp {
                             }
                         }
                     });
-                    (refresh, copied, update)
+                    (refresh, copied, update, zoom_delta)
                 };
                 if wide {
                     ui.horizontal(|ui| {
@@ -1375,7 +1405,7 @@ impl eframe::App for KdApp {
                         if let Some(t) = nav(ui, &self.tab) {
                             self.tab = t;
                         }
-                        let (refresh, copied, update) = right_group(ui, &self.current_model.clone());
+                        let (refresh, copied, update, zoom_delta) = right_group(ui, &self.current_model.clone());
                         if update {
                             self.start_update();
                         }
@@ -1385,6 +1415,11 @@ impl eframe::App for KdApp {
                         }
                         if refresh {
                             self.refresh();
+                        }
+                        if zoom_delta != 0 {
+                            self.zoom = (self.zoom + 0.1 * zoom_delta as f32).clamp(0.8, 1.6);
+                            save_zoom(self.zoom);
+                            self.message = Some((format!("Zoom {:.0}%", self.zoom * 100.0), true));
                         }
                     });
                 } else {
@@ -1399,7 +1434,7 @@ impl eframe::App for KdApp {
                                 );
                             }
                         });
-                        let (refresh, copied, update) = right_group(ui, &self.current_model.clone());
+                        let (refresh, copied, update, zoom_delta) = right_group(ui, &self.current_model.clone());
                         if update {
                             self.start_update();
                         }
@@ -1409,6 +1444,11 @@ impl eframe::App for KdApp {
                         }
                         if refresh {
                             self.refresh();
+                        }
+                        if zoom_delta != 0 {
+                            self.zoom = (self.zoom + 0.1 * zoom_delta as f32).clamp(0.8, 1.6);
+                            save_zoom(self.zoom);
+                            self.message = Some((format!("Zoom {:.0}%", self.zoom * 100.0), true));
                         }
                     });
                     ui.add_space(8.0);
